@@ -1,0 +1,65 @@
+name: NCR Realty News Scheduled Pipeline & 9 PM IST Digest
+
+on:
+  schedule:
+    # Hourly collection -> Gemini AI -> Intelligence Sync -> Instant Breaking Alerts
+    - cron: "0 * * * *"
+    # Daily 9:00 PM Asia/Kolkata (15:30 UTC) Digest
+    - cron: "30 15 * * *"
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "Job to trigger (pipeline or digest)"
+        required: true
+        default: "pipeline"
+        type: choice
+        options:
+          - pipeline
+          - digest
+
+jobs:
+  trigger-scheduled-job:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine target endpoint
+        id: target
+        run: |
+          if [ "${{ github.event.schedule }}" = "30 15 * * *" ] || [ "${{ github.event.inputs.job }}" = "digest" ]; then
+            echo "endpoint=/api/telegram/digest" >> "$GITHUB_OUTPUT"
+            echo 'payload={}' >> "$GITHUB_OUTPUT"
+          else
+            echo "endpoint=/api/pipeline/run" >> "$GITHUB_OUTPUT"
+            echo 'payload={"limitPerSource":20,"aiBatchSize":8,"notifyLimit":10}' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Wake server and verify database health
+        env:
+          APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
+        run: |
+          if [ -z "$APP_BASE_URL" ]; then
+            echo "Missing APP_BASE_URL GitHub repository secret."
+            exit 1
+          fi
+          BASE="${APP_BASE_URL%/}"
+          curl -fsS --retry 3 --retry-delay 15 --max-time 30 "${BASE}/api/health/db" > /dev/null
+
+      - name: Call deployed scheduler endpoint
+        env:
+          APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -z "$APP_BASE_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "Missing APP_BASE_URL or CRON_SECRET GitHub repository secret."
+            exit 1
+          fi
+          BASE="${APP_BASE_URL%/}"
+          STATUS=$(curl -sS --max-time 300 -o response.json -w "%{http_code}" \
+            -X POST "${BASE}${{ steps.target.outputs.endpoint }}" \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
+            -H "Content-Type: application/json" \
+            -d '${{ steps.target.outputs.payload }}')
+          echo "HTTP_STATUS=${STATUS}"
+          cat response.json
+          if [ "$STATUS" -ge 400 ]; then
+            exit 1
+          fi

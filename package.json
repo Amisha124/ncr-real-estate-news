@@ -2,6 +2,9 @@
   "name": "ncr-realty-intelligence",
   "version": "0.1.0",
   "private": true,
+  "engines": {
+    "node": ">=20.9.0"
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build",
@@ -9,6 +12,10 @@
     "lint": "eslint"
   },
   "dependencies": {
+    "@google/genai": "^3.9.0",
+    "fast-xml-parser": "^5.12.1",
+    "lucide-react": "^1.91.0",
+    "mongodb": "^7.10.0",
     "next": "16.5.1",
     "react": "19.3.1",
     "react-dom": "19.3.1"
@@ -20,6 +27,7 @@
     "@types/react-dom": "^19",
     "eslint": "^10",
     "eslint-config-next": "16.5.1",
+    "playwright": "^1.66.0",
     "tailwindcss": "4.3.3",
     "typescript": "^5"
   }

@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 450" fill="none">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="450" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="60%" stop-color="#1E3A5F"/>
+      <stop offset="100%" stop-color="#3B82F6" stop-opacity="0.35"/>
+    </linearGradient>
+    <linearGradient id="runway" x1="400" y1="280" x2="400" y2="450" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#090F1A"/>
+    </linearGradient>
+  </defs>
+  <rect width="800" height="450" fill="url(#sky)"/>
+  <circle cx="640" cy="110" r="46" fill="#93C5FD" fill-opacity="0.16"/>
+  <circle cx="640" cy="110" r="24" fill="#DBEAFE" fill-opacity="0.28"/>
+  <path d="M0 285 L800 285 L800 450 L0 450 Z" fill="url(#runway)"/>
+  <!-- Airport Terminal Canopy -->
+  <path d="M120 285 L180 210 L620 210 L680 285 Z" fill="#1E293B" stroke="#60A5FA" stroke-width="2"/>
+  <path d="M160 210 Q400 168 640 210" stroke="#93C5FD" stroke-width="3" fill="#2563EB" fill-opacity="0.2"/>
+  <rect x="210" y="232" width="380" height="53" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.4"/>
+  <line x1="250" y1="232" x2="250" y2="285" stroke="#38BDF8" stroke-opacity="0.35"/>
+  <line x1="300" y1="232" x2="300" y2="285" stroke="#38BDF8" stroke-opacity="0.35"/>
+  <line x1="350" y1="232" x2="350" y2="285" stroke="#38BDF8" stroke-opacity="0.35"/>
+  <line x1="400" y1="232" x2="400" y2="285" stroke="#38BDF8" stroke-opacity="0.35"/>
+  <line x1="450" y1="232" x2="450" y2="285" stroke="#38BDF8" stroke-opacity="0.35"/>
+  <line x1="500" y1="232" x2="500" y2="285" stroke="#38BDF8" stroke-opacity="0.35"/>
+  <line x1="550" y1="232" x2="550" y2="285" stroke="#38BDF8" stroke-opacity="0.35"/>
+  <!-- ATC Tower -->
+  <rect x="695" y="130" width="22" height="155" fill="#334155"/>
+  <path d="M680 130 L732 130 L724 108 L688 108 Z" fill="#1D4ED8"/>
+  <rect x="687" y="114" width="38" height="10" fill="#BAE6FD" fill-opacity="0.7"/>
+  <!-- Runway Perspectives -->
+  <polygon points="360,285 440,285 620,450 180,450" fill="#0F172A" stroke="#475569" stroke-width="1.5"/>
+  <line x1="400" y1="295" x2="400" y2="445" stroke="#F8FAFC" stroke-width="3" stroke-dasharray="18 14" stroke-opacity="0.7"/>
+  <!-- Aircraft Silhouette -->
+  <path d="M475 112 L525 98 L540 102 L505 116 L518 128 L508 130 L492 119 L468 125 L462 120 Z" fill="#E2E8F0"/>
+  <!-- Subtle Grid -->
+  <text x="36" y="48" fill="#93C5FD" font-family="sans-serif" font-size="13" font-weight="600" letter-spacing="2">JEWAR AVIATION &amp; YEIDA CORRIDOR</text>
+</svg>
