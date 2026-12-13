@@ -15,6 +15,7 @@ import {
   recordSubscriberDeliveryResult,
 } from "@/lib/telegram/subscribers";
 import { generateIntelligenceReport } from "@/lib/reports/generator";
+import { PipelineLockError, withDigestLock } from "@/lib/pipeline/lock";
 import {
   CollectedNewsDocument,
   IntelligenceReportDocument,
@@ -1106,258 +1107,291 @@ export async function sendDailyTelegramSummary(options?: {
     };
   }
 
-  const db = await getDatabase();
-  await ensureNewsIndexes(db);
-  const digestRunsCol = db.collection<TelegramDigestRunDocument>(
-    COLLECTIONS.TELEGRAM_DIGEST_RUNS
-  );
-  const notifCol = db.collection<TelegramNotificationDocument>(
-    COLLECTIONS.TELEGRAM_NOTIFICATIONS
-  );
-  const articlesCol = db.collection<CollectedNewsDocument>(
-    COLLECTIONS.NEWS_ARTICLES
-  );
+  const runDigest = async (): Promise<SendDailyDigestResult> => {
+    const db = await getDatabase();
+    await ensureNewsIndexes(db);
+    const digestRunsCol = db.collection<TelegramDigestRunDocument>(
+      COLLECTIONS.TELEGRAM_DIGEST_RUNS
+    );
+    const notifCol = db.collection<TelegramNotificationDocument>(
+      COLLECTIONS.TELEGRAM_NOTIFICATIONS
+    );
+    const articlesCol = db.collection<CollectedNewsDocument>(
+      COLLECTIONS.NEWS_ARTICLES
+    );
 
-  const existingToday = await digestRunsCol.findOne({ digestDateKey });
-  if (existingToday?.status === "sent" && !options?.force) {
-    return {
-      configured: cfg.botConfigured,
-      autoEnabled,
-      digestDateKey,
-      windowStartIso: existingToday.windowStartIso,
-      windowEndIso: existingToday.windowEndIso,
-      status: "skipped_already_sent",
-      articlesConsidered: existingToday.articlesConsidered,
-      articlesIncluded: existingToday.articlesIncluded,
-      alreadyCoveredExcluded: existingToday.alreadyCoveredExcluded,
-      noNewNewsFallback: existingToday.noNewNewsFallback,
-      categoriesIncluded: existingToday.categoriesIncluded,
-      locationsIncluded: existingToday.locationsIncluded,
-      recipients: existingToday.recipients,
-      sent: 0,
-      duplicatesSkipped: 1,
-      failed: 0,
-    };
-  }
-
-  // Determine exact previous digest boundary & avoid repeating stories included in recent digests
-  const previousSentRuns = await digestRunsCol
-    .find({ status: "sent", digestDateKey: { $ne: digestDateKey } })
-    .sort({ executedAtIso: -1 })
-    .limit(2)
-    .toArray();
-
-  const previousDigest = previousSentRuns[0] ?? null;
-  const windowStart = previousDigest
-    ? new Date(previousDigest.windowEndIso)
-    : new Date(now.getTime() - 24 * 60 * 60 * 1000);
-  const windowStartIso = windowStart.toISOString();
-
-  const previouslyIncludedHashes = new Set<string>(
-    previousSentRuns.flatMap((r) => r.includedContentHashes ?? [])
-  );
-
-  // Query live-collected qualifying articles within the digest window (never historical_backfill)
-  const windowCandidates = await articlesCol
-    .find({
-      isNcrRelevant: { $ne: false },
-      relevanceScore: { $gt: 0 },
-      collectionOrigin: { $ne: "historical_backfill" },
-      $or: [
-        { collectedAt: { $gt: windowStart, $lte: now } },
-        { aiProcessedAt: { $gt: windowStart, $lte: now } },
-      ],
-    })
-    .sort({ relevanceScore: -1, publishedAt: -1, collectedAt: -1 })
-    .limit(80)
-    .toArray();
-
-  let alreadyCoveredExcluded = 0;
-  const includedArticles = windowCandidates.filter((doc) => {
-    if (!previouslyIncludedHashes.has(doc.contentHash)) return true;
-    // Allow re-inclusion only if AI enrichment completed newly during this window
-    const updatedInWindow =
-      doc.aiProcessedAt &&
-      doc.aiProcessedAt.getTime() > windowStart.getTime() &&
-      doc.collectedAt &&
-      doc.collectedAt.getTime() <= windowStart.getTime();
-    if (updatedInWindow) return true;
-    alreadyCoveredExcluded++;
-    return false;
-  });
-
-  const formatted = formatWindowDailyDigestTelegramMessage({
-    digestDateKey,
-    windowStartIso,
-    windowEndIso,
-    articles: includedArticles,
-  });
-
-  const recipients = await getActiveBroadcastChatIds();
-  if (options?.dryRun) {
-    return {
-      configured: cfg.botConfigured && recipients.length > 0,
-      autoEnabled,
-      digestDateKey,
-      windowStartIso,
-      windowEndIso,
-      status: "dry_run",
-      articlesConsidered: windowCandidates.length,
-      articlesIncluded: includedArticles.length,
-      alreadyCoveredExcluded,
-      noNewNewsFallback: formatted.noNewNewsFallback,
-      categoriesIncluded: formatted.categoriesIncluded,
-      locationsIncluded: formatted.locationsIncluded,
-      recipients: recipients.length,
-      sent: 0,
-      duplicatesSkipped: 0,
-      failed: 0,
-      messagePreview: formatted.text,
-    };
-  }
-
-  if (!cfg.botConfigured || recipients.length === 0) {
-    return {
-      configured: false,
-      autoEnabled,
-      digestDateKey,
-      windowStartIso,
-      windowEndIso,
-      status: "failed",
-      articlesConsidered: windowCandidates.length,
-      articlesIncluded: includedArticles.length,
-      alreadyCoveredExcluded,
-      noNewNewsFallback: formatted.noNewNewsFallback,
-      categoriesIncluded: formatted.categoriesIncluded,
-      locationsIncluded: formatted.locationsIncluded,
-      recipients: recipients.length,
-      sent: 0,
-      duplicatesSkipped: 0,
-      failed: 0,
-    };
-  }
-
-  const digestHash = `daily-digest-${digestDateKey}`;
-  let sent = 0;
-  let duplicatesSkipped = 0;
-  let failed = 0;
-  let lastError: string | null = null;
-
-  for (const chatId of recipients) {
-    const existingNotif = await notifCol.findOne({
-      contentHash: digestHash,
-      chatId,
-      notificationType: "daily_digest",
-      status: "sent",
-    });
-    if (existingNotif && !options?.force) {
-      duplicatesSkipped++;
-      continue;
+    const existingToday = await digestRunsCol.findOne({ digestDateKey });
+    if (existingToday?.status === "sent" && !options?.force) {
+      return {
+        configured: cfg.botConfigured,
+        autoEnabled,
+        digestDateKey,
+        windowStartIso: existingToday.windowStartIso,
+        windowEndIso: existingToday.windowEndIso,
+        status: "skipped_already_sent",
+        articlesConsidered: existingToday.articlesConsidered,
+        articlesIncluded: existingToday.articlesIncluded,
+        alreadyCoveredExcluded: existingToday.alreadyCoveredExcluded,
+        noNewNewsFallback: existingToday.noNewNewsFallback,
+        categoriesIncluded: existingToday.categoriesIncluded,
+        locationsIncluded: existingToday.locationsIncluded,
+        recipients: existingToday.recipients,
+        sent: 0,
+        duplicatesSkipped: 1,
+        failed: 0,
+      };
     }
 
-    const res = await sendTelegramMessage({
-      chatId,
-      text: formatted.text,
-      disableWebPagePreview: true,
+    // Determine exact previous digest boundary & avoid repeating stories included in recent digests
+    const previousSentRuns = await digestRunsCol
+      .find({ status: "sent", digestDateKey: { $ne: digestDateKey } })
+      .sort({ executedAtIso: -1 })
+      .limit(2)
+      .toArray();
+
+    const previousDigest = previousSentRuns[0] ?? null;
+    const windowStart = previousDigest
+      ? new Date(previousDigest.windowEndIso)
+      : new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const windowStartIso = windowStart.toISOString();
+
+    const previouslyIncludedHashes = new Set<string>(
+      previousSentRuns.flatMap((r) => r.includedContentHashes ?? [])
+    );
+
+    // Query live-collected qualifying articles within the digest window (never historical_backfill)
+    const windowCandidates = await articlesCol
+      .find({
+        isNcrRelevant: { $ne: false },
+        relevanceScore: { $gt: 0 },
+        collectionOrigin: { $ne: "historical_backfill" },
+        $or: [
+          { collectedAt: { $gt: windowStart, $lte: now } },
+          { aiProcessedAt: { $gt: windowStart, $lte: now } },
+        ],
+      })
+      .sort({ relevanceScore: -1, publishedAt: -1, collectedAt: -1 })
+      .limit(80)
+      .toArray();
+
+    let alreadyCoveredExcluded = 0;
+    const includedArticles = windowCandidates.filter((doc) => {
+      if (!previouslyIncludedHashes.has(doc.contentHash)) return true;
+      // Allow re-inclusion only if AI enrichment completed newly during this window
+      const updatedInWindow =
+        doc.aiProcessedAt &&
+        doc.aiProcessedAt.getTime() > windowStart.getTime() &&
+        doc.collectedAt &&
+        doc.collectedAt.getTime() <= windowStart.getTime();
+      if (updatedInWindow) return true;
+      alreadyCoveredExcluded++;
+      return false;
     });
 
-    const msgTime = new Date();
-    const notificationId = `tg-digest-${crypto
-      .createHash("sha256")
-      .update(`${digestHash}:${chatId}:${msgTime.getTime()}`)
-      .digest("hex")
-      .slice(0, 12)}`;
+    const formatted = formatWindowDailyDigestTelegramMessage({
+      digestDateKey,
+      windowStartIso,
+      windowEndIso,
+      articles: includedArticles,
+    });
 
-    await notifCol.updateOne(
-      { contentHash: digestHash, chatId, notificationType: "daily_digest" },
-      {
-        $set: {
-          notificationId,
-          articleSlug: digestHash,
-          canonicalUrl: `/ai-reports?period=daily`,
-          headline: `NCR Realty News — 9:00 PM IST Daily Digest (${digestDateKey})`,
-          location: "Delhi",
-          category: "Top Developments",
-          impactScore: 8.0,
-          marketImpact: "High",
-          impactDirection: "Neutral",
-          originalUrl: `/ai-reports`,
-          status: res.ok ? "sent" : "failed",
-          telegramMessageId: res.messageId,
-          error: res.error,
-          updatedAt: msgTime,
+    const recipients = await getActiveBroadcastChatIds();
+    if (options?.dryRun) {
+      return {
+        configured: cfg.botConfigured && recipients.length > 0,
+        autoEnabled,
+        digestDateKey,
+        windowStartIso,
+        windowEndIso,
+        status: "dry_run",
+        articlesConsidered: windowCandidates.length,
+        articlesIncluded: includedArticles.length,
+        alreadyCoveredExcluded,
+        noNewNewsFallback: formatted.noNewNewsFallback,
+        categoriesIncluded: formatted.categoriesIncluded,
+        locationsIncluded: formatted.locationsIncluded,
+        recipients: recipients.length,
+        sent: 0,
+        duplicatesSkipped: 0,
+        failed: 0,
+        messagePreview: formatted.text,
+      };
+    }
+
+    if (!cfg.botConfigured || recipients.length === 0) {
+      return {
+        configured: false,
+        autoEnabled,
+        digestDateKey,
+        windowStartIso,
+        windowEndIso,
+        status: "failed",
+        articlesConsidered: windowCandidates.length,
+        articlesIncluded: includedArticles.length,
+        alreadyCoveredExcluded,
+        noNewNewsFallback: formatted.noNewNewsFallback,
+        categoriesIncluded: formatted.categoriesIncluded,
+        locationsIncluded: formatted.locationsIncluded,
+        recipients: recipients.length,
+        sent: 0,
+        duplicatesSkipped: 0,
+        failed: 0,
+      };
+    }
+
+    const digestHash = `daily-digest-${digestDateKey}`;
+    let sent = 0;
+    let duplicatesSkipped = 0;
+    let failed = 0;
+    let lastError: string | null = null;
+
+    for (const chatId of recipients) {
+      const existingNotif = await notifCol.findOne({
+        contentHash: digestHash,
+        chatId,
+        notificationType: "daily_digest",
+        status: "sent",
+      });
+      if (existingNotif && !options?.force) {
+        duplicatesSkipped++;
+        continue;
+      }
+
+      const res = await sendTelegramMessage({
+        chatId,
+        text: formatted.text,
+        disableWebPagePreview: true,
+      });
+
+      const msgTime = new Date();
+      const notificationId = `tg-digest-${crypto
+        .createHash("sha256")
+        .update(`${digestHash}:${chatId}:${msgTime.getTime()}`)
+        .digest("hex")
+        .slice(0, 12)}`;
+
+      await notifCol.updateOne(
+        { contentHash: digestHash, chatId, notificationType: "daily_digest" },
+        {
+          $set: {
+            notificationId,
+            articleSlug: digestHash,
+            canonicalUrl: `/ai-reports?period=daily`,
+            headline: `NCR Realty News — 9:00 PM IST Daily Digest (${digestDateKey})`,
+            location: "Delhi",
+            category: "Top Developments",
+            impactScore: 8.0,
+            marketImpact: "High",
+            impactDirection: "Neutral",
+            originalUrl: `/ai-reports`,
+            status: res.ok ? "sent" : "failed",
+            telegramMessageId: res.messageId,
+            error: res.error,
+            updatedAt: msgTime,
+          },
+          $setOnInsert: {
+            contentHash: digestHash,
+            chatId,
+            notificationType: "daily_digest",
+            createdAt: msgTime,
+            createdAtIso: msgTime.toISOString(),
+          },
         },
-        $setOnInsert: {
-          contentHash: digestHash,
-          chatId,
-          notificationType: "daily_digest",
-          createdAt: msgTime,
-          createdAtIso: msgTime.toISOString(),
-        },
-      },
+        { upsert: true }
+      );
+
+      if (res.ok) {
+        sent++;
+      } else {
+        failed++;
+        lastError = res.error;
+      }
+      await sleep(PER_RECIPIENT_PAUSE_MS);
+    }
+
+    const finalStatus: TelegramDigestRunDocument["status"] =
+      sent > 0 || duplicatesSkipped > 0 ? "sent" : "failed";
+
+    const digestRunDoc: TelegramDigestRunDocument = {
+      digestId: `digest-${digestDateKey}-${crypto.randomBytes(3).toString("hex")}`,
+      digestDateKey,
+      timezone: "Asia/Kolkata",
+      scheduledIstTime: "21:00",
+      windowStartIso,
+      windowEndIso,
+      status: finalStatus,
+      articlesConsidered: windowCandidates.length,
+      articlesIncluded: includedArticles.length,
+      alreadyCoveredExcluded,
+      noNewNewsFallback: formatted.noNewNewsFallback,
+      includedContentHashes: includedArticles.map((d) => d.contentHash),
+      categoriesIncluded: formatted.categoriesIncluded,
+      locationsIncluded: formatted.locationsIncluded,
+      recipients: recipients.length,
+      sentCount: sent,
+      failedCount: failed,
+      error: lastError,
+      executedAt: now,
+      executedAtIso: windowEndIso,
+    };
+
+    await digestRunsCol.updateOne(
+      { digestDateKey },
+      { $set: digestRunDoc },
       { upsert: true }
     );
 
-    if (res.ok) {
-      sent++;
-    } else {
-      failed++;
-      lastError = res.error;
-    }
-    await sleep(PER_RECIPIENT_PAUSE_MS);
+    // Also refresh daily IntelligenceReport snapshot safely when news exists
+    await generateIntelligenceReport("daily", { forceRefresh: true }).catch(() => null);
+
+    return {
+      configured: true,
+      autoEnabled,
+      digestDateKey,
+      windowStartIso,
+      windowEndIso,
+      status: finalStatus,
+      articlesConsidered: windowCandidates.length,
+      articlesIncluded: includedArticles.length,
+      alreadyCoveredExcluded,
+      noNewNewsFallback: formatted.noNewNewsFallback,
+      categoriesIncluded: formatted.categoriesIncluded,
+      locationsIncluded: formatted.locationsIncluded,
+      recipients: recipients.length,
+      sent,
+      duplicatesSkipped,
+      failed,
+    };
+  };
+
+  if (options?.dryRun) {
+    return runDigest();
   }
 
-  const finalStatus: TelegramDigestRunDocument["status"] =
-    sent > 0 || duplicatesSkipped > 0 ? "sent" : "failed";
-
-  const digestRunDoc: TelegramDigestRunDocument = {
-    digestId: `digest-${digestDateKey}-${crypto.randomBytes(3).toString("hex")}`,
-    digestDateKey,
-    timezone: "Asia/Kolkata",
-    scheduledIstTime: "21:00",
-    windowStartIso,
-    windowEndIso,
-    status: finalStatus,
-    articlesConsidered: windowCandidates.length,
-    articlesIncluded: includedArticles.length,
-    alreadyCoveredExcluded,
-    noNewNewsFallback: formatted.noNewNewsFallback,
-    includedContentHashes: includedArticles.map((d) => d.contentHash),
-    categoriesIncluded: formatted.categoriesIncluded,
-    locationsIncluded: formatted.locationsIncluded,
-    recipients: recipients.length,
-    sentCount: sent,
-    failedCount: failed,
-    error: lastError,
-    executedAt: now,
-    executedAtIso: windowEndIso,
-  };
-
-  await digestRunsCol.updateOne(
-    { digestDateKey },
-    { $set: digestRunDoc },
-    { upsert: true }
-  );
-
-  // Also refresh daily IntelligenceReport snapshot safely when news exists
-  await generateIntelligenceReport("daily", { forceRefresh: true }).catch(() => null);
-
-  return {
-    configured: true,
-    autoEnabled,
-    digestDateKey,
-    windowStartIso,
-    windowEndIso,
-    status: finalStatus,
-    articlesConsidered: windowCandidates.length,
-    articlesIncluded: includedArticles.length,
-    alreadyCoveredExcluded,
-    noNewNewsFallback: formatted.noNewNewsFallback,
-    categoriesIncluded: formatted.categoriesIncluded,
-    locationsIncluded: formatted.locationsIncluded,
-    recipients: recipients.length,
-    sent,
-    duplicatesSkipped,
-    failed,
-  };
+  const lockOwnerId = `digest-${digestDateKey}-${crypto.randomBytes(3).toString("hex")}`;
+  try {
+    return await withDigestLock(lockOwnerId, runDigest);
+  } catch (err) {
+    if (err instanceof PipelineLockError) {
+      return {
+        configured: cfg.botConfigured,
+        autoEnabled,
+        digestDateKey,
+        windowStartIso: fallbackStartIso,
+        windowEndIso,
+        status: "skipped_already_sent",
+        articlesConsidered: 0,
+        articlesIncluded: 0,
+        alreadyCoveredExcluded: 0,
+        noNewNewsFallback: false,
+        categoriesIncluded: [],
+        locationsIncluded: [],
+        recipients: 0,
+        sent: 0,
+        duplicatesSkipped: 1,
+        failed: 0,
+      };
+    }
+    throw err;
+  }
 }

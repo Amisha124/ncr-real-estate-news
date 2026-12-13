@@ -4,6 +4,8 @@ import { PipelineLockDocument } from "@/types/collector";
 
 const LOCK_ID = "ncr_pipeline_lock";
 const LOCK_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const DIGEST_LOCK_ID = "ncr_daily_digest_lock";
+const DIGEST_LOCK_TTL_MS = 3 * 60 * 1000; // 3 minutes
 
 export class PipelineLockError extends Error {
   constructor(
@@ -14,12 +16,15 @@ export class PipelineLockError extends Error {
   }
 }
 
-export async function withPipelineLock<T>(
+export async function withNamedLock<T>(
+  lockId: string,
   ownerRunId: string,
-  fn: () => Promise<T>
+  ttlMs: number,
+  fn: () => Promise<T>,
+  errorMessage?: string
 ): Promise<T> {
   const now = new Date();
-  const lockUntil = new Date(now.getTime() + LOCK_TTL_MS);
+  const lockUntil = new Date(now.getTime() + ttlMs);
 
   const db = await getDatabase();
   await ensureNewsIndexes(db);
@@ -30,12 +35,12 @@ export async function withPipelineLock<T>(
   try {
     const acquired = await locksCol.findOneAndUpdate(
       {
-        lockId: LOCK_ID,
+        lockId,
         $or: [{ lockedUntil: { $lte: now } }, { ownerRunId }],
       },
       {
         $set: {
-          lockId: LOCK_ID,
+          lockId,
           ownerRunId,
           lockedAt: now,
           lockedUntil: lockUntil,
@@ -45,12 +50,12 @@ export async function withPipelineLock<T>(
     );
 
     if (!acquired || acquired.ownerRunId !== ownerRunId) {
-      throw new PipelineLockError();
+      throw new PipelineLockError(errorMessage);
     }
   } catch (err: unknown) {
     const mongoErr = err as { code?: number };
     if (mongoErr?.code === 11000 || err instanceof PipelineLockError) {
-      throw new PipelineLockError();
+      throw new PipelineLockError(errorMessage);
     }
     throw err;
   }
@@ -58,6 +63,26 @@ export async function withPipelineLock<T>(
   try {
     return await fn();
   } finally {
-    await locksCol.deleteOne({ lockId: LOCK_ID, ownerRunId });
+    await locksCol.deleteOne({ lockId, ownerRunId });
   }
+}
+
+export async function withPipelineLock<T>(
+  ownerRunId: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  return withNamedLock(LOCK_ID, ownerRunId, LOCK_TTL_MS, fn);
+}
+
+export async function withDigestLock<T>(
+  ownerRunId: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  return withNamedLock(
+    DIGEST_LOCK_ID,
+    ownerRunId,
+    DIGEST_LOCK_TTL_MS,
+    fn,
+    "Another daily Telegram digest run is already in progress."
+  );
 }

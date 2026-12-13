@@ -17,6 +17,10 @@ on:
           - pipeline
           - digest
 
+concurrency:
+  group: ncr-scheduler-${{ github.event.inputs.job || github.event.schedule || 'default' }}
+  cancel-in-progress: false
+
 jobs:
   trigger-scheduled-job:
     runs-on: ubuntu-latest
@@ -27,6 +31,9 @@ jobs:
           if [ "${{ github.event.schedule }}" = "30 15 * * *" ] || [ "${{ github.event.inputs.job }}" = "digest" ]; then
             echo "endpoint=/api/telegram/digest" >> "$GITHUB_OUTPUT"
             echo 'payload={}' >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "schedule" ]; then
+            echo "endpoint=/api/pipeline/run" >> "$GITHUB_OUTPUT"
+            echo 'payload={"limitPerSource":20,"aiBatchSize":8,"notifyLimit":10,"skipIfRecentMinutes":45}' >> "$GITHUB_OUTPUT"
           else
             echo "endpoint=/api/pipeline/run" >> "$GITHUB_OUTPUT"
             echo 'payload={"limitPerSource":20,"aiBatchSize":8,"notifyLimit":10}' >> "$GITHUB_OUTPUT"
@@ -60,6 +67,10 @@ jobs:
             -d '${{ steps.target.outputs.payload }}')
           echo "HTTP_STATUS=${STATUS}"
           cat response.json
+          if [ "$STATUS" -eq 409 ]; then
+            echo "Another scheduled job already holds the execution lock; skipping duplicate run."
+            exit 0
+          fi
           if [ "$STATUS" -ge 400 ]; then
             exit 1
           fi
