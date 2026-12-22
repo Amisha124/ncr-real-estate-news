@@ -1,17 +1,21 @@
 import { NextRequest, NextResponse, connection } from "next/server";
 import { getDatabase } from "@/lib/mongodb";
 import { verifyAiProcessingSecret } from "@/lib/news/auth";
-import { COLLECTIONS } from "@/lib/news/dbIndexes";
-import { PipelineLockError } from "@/lib/pipeline/lock";
-import { runOrchestratedPipeline } from "@/lib/pipeline/orchestrator";
+import { COLLECTIONS, ensureNewsIndexes } from "@/lib/news/dbIndexes";
+import { PipelineLockError, acquirePipelineLock, releasePipelineLock } from "@/lib/pipeline/lock";
+import {
+  createInitialPipelineRunDoc,
+  createPipelineRunId,
+  runOrchestratedPipeline,
+} from "@/lib/pipeline/orchestrator";
 import { PipelineRunDocument } from "@/types/collector";
 
 export const maxDuration = 300;
 
 const DEFAULT_CRON_LIMIT_PER_SOURCE = 20;
-const DEFAULT_CRON_AI_BATCH_SIZE = 8;
+const DEFAULT_CRON_AI_BATCH_SIZE = 5;
 const DEFAULT_CRON_NOTIFY_LIMIT = 10;
-const DEFAULT_SCHEDULER_DEDUPE_MINUTES = 45;
+const DEFAULT_SCHEDULER_DEDUPE_MINUTES = 25;
 
 function parseClampedInt(
   value: unknown,
@@ -32,7 +36,7 @@ async function findRecentPipelineRun(minutes: number): Promise<{
     .collection<PipelineRunDocument>(COLLECTIONS.PIPELINE_RUNS)
     .findOne(
       {
-        status: { $in: ["completed", "partial"] },
+        status: { $in: ["running", "completed", "partial"] },
         startedAt: { $gte: cutoff },
       },
       { sort: { startedAt: -1 }, projection: { runId: 1, startedAt: 1 } }
@@ -71,6 +75,8 @@ export async function POST(req: NextRequest) {
     let includeFailedAi = false;
     let notifyLimit: number | undefined;
     let skipIfRecentMinutes: number | undefined;
+    let runAsync = false;
+    let dryRunTelegram = false;
 
     try {
       const body = (await req.json()) as {
@@ -80,6 +86,8 @@ export async function POST(req: NextRequest) {
         includeFailedAi?: boolean;
         notifyLimit?: number;
         skipIfRecentMinutes?: number;
+        async?: boolean;
+        dryRunTelegram?: boolean;
       };
       if (Array.isArray(body?.sourceIds)) {
         sourceIds = body.sourceIds.filter((s) => typeof s === "string");
@@ -91,6 +99,12 @@ export async function POST(req: NextRequest) {
       }
       notifyLimit = parseClampedInt(body?.notifyLimit, 1, 25);
       skipIfRecentMinutes = parseClampedInt(body?.skipIfRecentMinutes, 1, 180);
+      if (typeof body?.async === "boolean") {
+        runAsync = body.async;
+      }
+      if (typeof body?.dryRunTelegram === "boolean") {
+        dryRunTelegram = body.dryRunTelegram;
+      }
     } catch {
       // Optional JSON body
     }
@@ -111,6 +125,50 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    if (runAsync) {
+      const startedAt = new Date();
+      const runId = createPipelineRunId(startedAt);
+      await acquirePipelineLock(runId);
+
+      try {
+        const db = await getDatabase();
+        await ensureNewsIndexes(db);
+        await db
+          .collection<PipelineRunDocument>(COLLECTIONS.PIPELINE_RUNS)
+          .insertOne(createInitialPipelineRunDoc(runId, "api", startedAt));
+      } catch (initErr) {
+        await releasePipelineLock(runId);
+        throw initErr;
+      }
+
+      void runOrchestratedPipeline({
+        triggeredBy: "api",
+        sourceIds,
+        limitPerSource,
+        aiBatchSize,
+        includeFailedAi,
+        notifyLimit,
+        preAcquiredRunId: runId,
+        dryRunTelegram,
+      }).catch((bgErr) => {
+        console.error(
+          `[Pipeline Async] ${runId} failed:`,
+          bgErr instanceof Error ? bgErr.message : "Unknown error"
+        );
+      });
+
+      return NextResponse.json(
+        {
+          status: "accepted",
+          runId,
+          startedAt: startedAt.toISOString(),
+          pollEndpoint: `/api/pipeline/status?runId=${encodeURIComponent(runId)}`,
+          timestamp: new Date().toISOString(),
+        },
+        { status: 202 }
+      );
+    }
+
     const pipelineRun = await runOrchestratedPipeline({
       triggeredBy: "api",
       sourceIds,
@@ -118,6 +176,7 @@ export async function POST(req: NextRequest) {
       aiBatchSize,
       includeFailedAi,
       notifyLimit,
+      dryRunTelegram,
     });
 
     return NextResponse.json(
@@ -135,6 +194,10 @@ export async function POST(req: NextRequest) {
         { status: 409 }
       );
     }
+    console.error(
+      "[Pipeline POST] Failed:",
+      err instanceof Error ? err.message : "Unknown error"
+    );
     return NextResponse.json(
       { status: "error", message: "Pipeline orchestration run failed." },
       { status: 500 }
@@ -227,6 +290,10 @@ export async function GET(req: NextRequest) {
         { status: 409 }
       );
     }
+    console.error(
+      "[Pipeline GET] Failed:",
+      err instanceof Error ? err.message : "Unknown error"
+    );
     return NextResponse.json(
       { status: "error", message: "Scheduled pipeline run failed." },
       { status: 500 }

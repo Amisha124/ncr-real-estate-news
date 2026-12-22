@@ -6,7 +6,9 @@ import {
   computeContentHash,
   createDeterministicSlug,
   normalizeDate,
+  normalizeHeadlineForDedup,
   normalizeUrl,
+  stripHeadlineSuffixes,
   stripHtmlAndEntities,
 } from "@/lib/news/normalizer";
 import { evaluateNcrRealtyRelevance } from "@/lib/news/relevance";
@@ -125,8 +127,8 @@ export async function fetchWithRetry(
 
 function getPublishedSortMs(publishedRaw: string | null): number {
   if (!publishedRaw) return -1;
-  const t = Date.parse(publishedRaw);
-  return Number.isFinite(t) ? t : -1;
+  const norm = normalizeDate(publishedRaw);
+  return norm.publishedAt ? norm.publishedAt.getTime() : -1;
 }
 
 function extractText(val: unknown): string {
@@ -173,6 +175,13 @@ export function parseRssOrAtomItems(xmlText: string): ParsedFeedItem[] {
       const rawDescHtml = extractText(
         item.description ?? item["content:encoded"] ?? item.summary
       );
+      const rawImageHtml = [
+        extractText(item.description),
+        extractText(item["content:encoded"]),
+        extractText(item.summary),
+      ]
+        .filter(Boolean)
+        .join("\n");
       const description = stripHtmlAndEntities(rawDescHtml);
       const publishedRaw =
         stripHtmlAndEntities(
@@ -183,7 +192,7 @@ export function parseRssOrAtomItems(xmlText: string): ParsedFeedItem[] {
         sourceLabel && headline.endsWith(` - ${sourceLabel}`)
           ? headline.slice(0, -(` - ${sourceLabel}`).length).trim()
           : headline;
-      const img = extractImageFromRssItem(item, rawDescHtml, url);
+      const img = extractImageFromRssItem(item, rawImageHtml, url);
       if (cleanedHeadline && url) {
         items.push({
           headline: cleanedHeadline,
@@ -208,11 +217,17 @@ export function parseRssOrAtomItems(xmlText: string): ParsedFeedItem[] {
       const headline = stripHtmlAndEntities(extractText(entry.title));
       const url = extractAtomLink(entry.link).trim();
       const rawDescHtml = extractText(entry.summary ?? entry.content);
+      const rawImageHtml = [
+        extractText(entry.content),
+        extractText(entry.summary),
+      ]
+        .filter(Boolean)
+        .join("\n");
       const description = stripHtmlAndEntities(rawDescHtml);
       const publishedRaw =
         stripHtmlAndEntities(extractText(entry.published ?? entry.updated)) ||
         null;
-      const img = extractImageFromRssItem(entry, rawDescHtml, url);
+      const img = extractImageFromRssItem(entry, rawImageHtml, url);
       if (headline && url) {
         items.push({
           headline,
@@ -307,6 +322,7 @@ export interface RunCollectionOptions {
   triggeredBy?: "manual" | "api";
   sourceIds?: string[];
   limitPerSource?: number;
+  maxDurationMs?: number;
 }
 
 export async function runNewsCollection(
@@ -334,11 +350,75 @@ export async function runNewsCollection(
     sourceQuery.sourceId = { $in: options.sourceIds };
   }
 
-  const sources = await sourcesCol.find(sourceQuery).toArray();
+  const rawSources = await sourcesCol.find(sourceQuery).toArray();
+  // Prioritize direct official & publisher RSS feeds before Google News wrapper feeds
+  // so authentic publisher URLs and RSS images win same-story deduplication.
+  const sources = [...rawSources].sort((a, b) => {
+    const isGnewsA =
+      a.sourceId.startsWith("gnews-") || a.url.includes("news.google.com");
+    const isGnewsB =
+      b.sourceId.startsWith("gnews-") || b.url.includes("news.google.com");
+    if (isGnewsA !== isGnewsB) return isGnewsA ? 1 : -1;
+    return 0;
+  });
 
   const sourceResults: SourceRunSummary[] = [];
   const seenBatchUrls = new Set<string>();
   const seenBatchHashes = new Set<string>();
+  const seenBatchHeadlineKeys = new Set<string>();
+  const seenNonOfficialHeadlinePubKeys = new Set<string>();
+
+  // Preload recent 14 days of DB article keys in one query so repeated hourly runs
+  // skip known articles & syndicated mirrors immediately without per-article findOne roundtrips.
+  const dedupLookbackDate = new Date(startedAt.getTime() - 14 * 24 * 60 * 60 * 1000);
+  const recentDocs = await articlesCol
+    .find(
+      {
+        $or: [
+          { collectedAt: { $gte: dedupLookbackDate } },
+          { publishedAt: { $gte: dedupLookbackDate } },
+        ],
+      },
+      {
+        projection: {
+          _id: 0,
+          canonicalUrl: 1,
+          contentHash: 1,
+          originalHeadline: 1,
+          publisher: 1,
+          dateKey: 1,
+          sourceId: 1,
+        },
+      }
+    )
+    .toArray();
+
+  for (const r of recentDocs) {
+    if (r.canonicalUrl) seenBatchUrls.add(r.canonicalUrl);
+    if (r.contentHash) seenBatchHashes.add(r.contentHash);
+    const isOfficialRec =
+      r.sourceId?.includes("official") ||
+      r.sourceId?.includes("rbi") ||
+      r.sourceId?.includes("nhb");
+    const normHead = normalizeHeadlineForDedup(
+      stripHeadlineSuffixes(r.originalHeadline ?? "")
+    );
+    if (normHead.length > 10 && !isOfficialRec) {
+      if (r.dateKey) {
+        seenBatchHeadlineKeys.add(`${normHead}::${r.dateKey}`);
+      }
+      if (r.publisher) {
+        seenNonOfficialHeadlinePubKeys.add(
+          `${normHead}::${r.publisher.toLowerCase().trim()}`
+        );
+      }
+    }
+  }
+
+  const collectionDeadlineMs =
+    options.maxDurationMs && options.maxDurationMs > 0
+      ? startedAt.getTime() + options.maxDurationMs
+      : null;
 
   let sourcesSucceeded = 0;
   let sourcesFailed = 0;
@@ -352,78 +432,201 @@ export async function runNewsCollection(
       ? options.limitPerSource
       : 60;
 
-  for (const source of sources) {
-    const srcStart = Date.now();
-    const attemptIso = new Date().toISOString();
+  const FEED_FETCH_CONCURRENCY = 8;
+  type FetchedSourcePayload =
+    | { kind: "skipped"; error: string; attemptIso: string; durationMs: number }
+    | {
+        kind: "ok";
+        rawItems: ParsedFeedItem[];
+        sourceHttpStatus: number | null;
+        attemptIso: string;
+        fetchDurationMs: number;
+      }
+    | {
+        kind: "error";
+        err: unknown;
+        attemptIso: string;
+        durationMs: number;
+      };
+
+  const fetchedPayloads = new Array<FetchedSourcePayload>(sources.length);
+  const hostNextAllowedAt = new Map<string, number>();
+  let nextSourceIdx = 0;
+
+  async function paceSourceHost(sourceUrl: string, rateLimitMs: number) {
+    let host = "default";
+    try {
+      host = new URL(sourceUrl).hostname.toLowerCase();
+    } catch {
+      return;
+    }
+    const minGapMs = host.includes("news.google.com")
+      ? Math.max(rateLimitMs || 550, 1100)
+      : Math.max(rateLimitMs || 450, 400);
+    const now = Date.now();
+    const slotAt = Math.max(now, hostNextAllowedAt.get(host) ?? now);
+    hostNextAllowedAt.set(host, slotAt + minGapMs);
+    const waitMs = slotAt - now;
+    if (waitMs > 0) {
+      await sleep(waitMs);
+    }
+  }
+
+  async function fetchWorker() {
+    while (true) {
+      const idx = nextSourceIdx++;
+      if (idx >= sources.length) break;
+      const source = sources[idx];
+      await paceSourceHost(source.url, source.rateLimitMs);
+      const fetchStart = Date.now();
+      const attemptIso = new Date().toISOString();
+
+      try {
+        if (source.respectRobotsTxt) {
+          const allowed = await isUrlAllowedByRobots(source.url);
+          if (!allowed) {
+            fetchedPayloads[idx] = {
+              kind: "skipped",
+              error: "Blocked by publisher robots.txt policy",
+              attemptIso,
+              durationMs: Date.now() - fetchStart,
+            };
+            continue;
+          }
+        }
+
+        let rawItems: ParsedFeedItem[] = [];
+        let sourceHttpStatus: number | null = null;
+        if (source.type === "api" || source.collectionMethod === "api") {
+          rawItems = await fetchApiSourceItems(source);
+          sourceHttpStatus = 200;
+        } else {
+          const res = await fetchWithRetry(source.url, {
+            maxRetries: Math.min(
+              source.maxRetries ?? parsePositiveIntEnv("NEWS_FETCH_MAX_RETRIES", 1),
+              2
+            ),
+            timeoutMs: Math.min(
+              source.timeoutMs ?? parsePositiveIntEnv("NEWS_FETCH_TIMEOUT_MS", 10000),
+              16000
+            ),
+          });
+          sourceHttpStatus = res.status;
+          if (!res.ok) {
+            throw Object.assign(new Error(`HTTP ${res.status} returned by feed`), {
+              httpStatus: res.status,
+            });
+          }
+          if (source.collectionMethod === "html_notices") {
+            rawItems = parseOfficialAuthorityHtml(
+              source.sourceId,
+              source.url,
+              source.publisher,
+              res.text
+            );
+          } else {
+            rawItems = parseRssOrAtomItems(res.text);
+          }
+        }
+
+        fetchedPayloads[idx] = {
+          kind: "ok",
+          rawItems,
+          sourceHttpStatus,
+          attemptIso,
+          fetchDurationMs: Date.now() - fetchStart,
+        };
+      } catch (err) {
+        fetchedPayloads[idx] = {
+          kind: "error",
+          err,
+          attemptIso,
+          durationMs: Date.now() - fetchStart,
+        };
+      }
+    }
+  }
+
+  await Promise.all(
+    Array.from(
+      { length: Math.min(FEED_FETCH_CONCURRENCY, Math.max(1, sources.length)) },
+      () => fetchWorker()
+    )
+  );
+
+  const cutoff24hMs = Date.now() - 24 * 60 * 60 * 1000;
+
+  for (let idx = 0; idx < sources.length; idx++) {
+    const source = sources[idx];
+    const payload = fetchedPayloads[idx];
+    const processStart = Date.now();
+    const attemptIso = payload?.attemptIso ?? new Date().toISOString();
 
     try {
-      if (source.respectRobotsTxt) {
-        const allowed = await isUrlAllowedByRobots(source.url);
-        if (!allowed) {
-          await sourcesCol.updateOne(
-            { sourceId: source.sourceId },
-            {
-              $set: {
-                lastAttemptAt: attemptIso,
-                lastError: "Blocked by publisher robots.txt policy",
-                updatedAt: attemptIso,
-              },
-            }
-          );
-          sourceResults.push({
-            sourceId: source.sourceId,
-            sourceName: source.name,
-            type: source.type,
-            status: "skipped",
-            parsed: 0,
-            relevant: 0,
-            inserted: 0,
-            duplicates: 0,
-            durationMs: Date.now() - srcStart,
-            error: "Blocked by publisher robots.txt policy",
-          });
-          continue;
-        }
-      }
-
-      let rawItems: ParsedFeedItem[] = [];
-      let sourceHttpStatus: number | null = null;
-      if (source.type === "api" || source.collectionMethod === "api") {
-        rawItems = await fetchApiSourceItems(source);
-        sourceHttpStatus = 200;
-      } else {
-        const res = await fetchWithRetry(source.url, {
-          maxRetries:
-            source.maxRetries ?? parsePositiveIntEnv("NEWS_FETCH_MAX_RETRIES", 2),
-          timeoutMs:
-            source.timeoutMs ?? parsePositiveIntEnv("NEWS_FETCH_TIMEOUT_MS", 12000),
+      if (!payload || payload.kind === "skipped") {
+        const msg =
+          payload?.kind === "skipped"
+            ? payload.error
+            : "Skipped source fetch.";
+        await sourcesCol.updateOne(
+          { sourceId: source.sourceId },
+          {
+            $set: {
+              lastAttemptAt: attemptIso,
+              lastError: msg,
+              updatedAt: attemptIso,
+            },
+          }
+        );
+        sourceResults.push({
+          sourceId: source.sourceId,
+          sourceName: source.name,
+          type: source.type,
+          status: "skipped",
+          parsed: 0,
+          relevant: 0,
+          inserted: 0,
+          duplicates: 0,
+          durationMs: payload?.durationMs ?? 0,
+          error: msg,
         });
-        sourceHttpStatus = res.status;
-        if (!res.ok) {
-          throw Object.assign(new Error(`HTTP ${res.status} returned by feed`), {
-            httpStatus: res.status,
-          });
-        }
-        if (source.collectionMethod === "html_notices") {
-          rawItems = parseOfficialAuthorityHtml(
-            source.sourceId,
-            source.url,
-            source.publisher,
-            res.text
-          );
-        } else {
-          rawItems = parseRssOrAtomItems(res.text);
-        }
+        continue;
       }
 
-      // Prioritize newest dated items first so fresh breaking stories are never crowded out by old feed entries
-      const sortedItems = [...rawItems].sort(
-        (a, b) => getPublishedSortMs(b.publishedRaw) - getPublishedSortMs(a.publishedRaw)
-      );
+      if (payload.kind === "error") {
+        throw payload.err;
+      }
+
+      const { rawItems, sourceHttpStatus, fetchDurationMs } = payload;
+
+      // Prioritize news published in the last 24h (IST-normalized), then newest descending
+      const sortedItems = [...rawItems].sort((a, b) => {
+        const msA = getPublishedSortMs(a.publishedRaw);
+        const msB = getPublishedSortMs(b.publishedRaw);
+        const freshA = msA >= cutoff24hMs ? 1 : 0;
+        const freshB = msB >= cutoff24hMs ? 1 : 0;
+        if (freshA !== freshB) return freshB - freshA;
+        return msB - msA;
+      });
       const cappedItems = sortedItems.slice(0, limitPerSource);
       let srcRelevant = 0;
       let srcInserted = 0;
       let srcDuplicates = 0;
+
+      const isOfficialSource = source.type === "official";
+      const candidates: Array<{
+        item: ParsedFeedItem;
+        canonicalUrl: string;
+        contentHash: string;
+        publisher: string;
+        collectedAt: Date;
+        originalPublishedRaw: string | null;
+        publishedAt: Date | null;
+        publishedAtIso: string | null;
+        publishedTimeAvailable: boolean;
+        dateKey: string;
+        relevance: ReturnType<typeof evaluateNcrRealtyRelevance>;
+      }> = [];
 
       for (const item of cappedItems) {
         const canonicalUrl = normalizeUrl(item.url);
@@ -442,7 +645,7 @@ export async function runNewsCollection(
         const relevance = evaluateNcrRealtyRelevance(
           item.headline,
           item.description,
-          { ...source, publisher },
+          { ...source, publisher, sourceId: source.sourceId },
           dateKey
         );
         if (!relevance.isRelevant) continue;
@@ -453,150 +656,274 @@ export async function runNewsCollection(
           publisher,
           dateKey
         );
+        const normHead = normalizeHeadlineForDedup(
+          stripHeadlineSuffixes(item.headline)
+        );
+        const normHeadlineKey = `${normHead}::${dateKey}`;
+        const normHeadlinePubKey = `${normHead}::${publisher
+          .toLowerCase()
+          .trim()}`;
 
-        // In-batch deduplication
+        // In-batch & recent-14d cross-run deduplication
         if (
           seenBatchUrls.has(canonicalUrl) ||
-          seenBatchHashes.has(contentHash)
+          seenBatchHashes.has(contentHash) ||
+          (!isOfficialSource &&
+            normHead.length > 10 &&
+            (seenBatchHeadlineKeys.has(normHeadlineKey) ||
+              seenNonOfficialHeadlinePubKeys.has(normHeadlinePubKey)))
         ) {
           srcDuplicates++;
           continue;
         }
         seenBatchUrls.add(canonicalUrl);
         seenBatchHashes.add(contentHash);
-
-        // Check existing DB document for duplicate detection
-        const existing = await articlesCol.findOne(
-          { $or: [{ canonicalUrl }, { contentHash }] },
-          { projection: { _id: 1 } }
-        );
-        if (existing) {
-          srcDuplicates++;
-          continue;
+        if (!isOfficialSource && normHead.length > 10) {
+          seenBatchHeadlineKeys.add(normHeadlineKey);
+          seenNonOfficialHeadlinePubKeys.add(normHeadlinePubKey);
         }
 
-        // Verify source URL accessibility and resolve og:image if RSS had no image
-        const urlCheck = await verifySourceArticleUrl(item.url, {
-          sourceType: source.type,
-          needOgImage: !item.rssImageUrl,
-        });
-
-        // If official PDF notice had no date in HTML/filename, use static PDF Last-Modified header
-        const effectiveDateMeta =
-          !publishedAt &&
-          source.collectionMethod === "html_notices" &&
-          urlCheck.lastModified
-            ? normalizeDate(urlCheck.lastModified, collectedAt)
-            : {
-                originalPublishedRaw,
-                publishedAt,
-                publishedAtIso,
-                publishedTimeAvailable,
-                dateKey,
-              };
-
-        const finalImageUrl = item.rssImageUrl ?? urlCheck.ogImageUrl ?? null;
-        const finalImageSource: ImageSourceType = item.rssImageUrl
-          ? item.rssImageSource
-          : urlCheck.ogImageUrl
-          ? "og_image"
-          : "category_fallback";
-
-        const slug = createDeterministicSlug(item.headline, canonicalUrl);
-        const collectionLagHours =
-          effectiveDateMeta.publishedTimeAvailable && effectiveDateMeta.publishedAt
-            ? Math.max(
-                0,
-                Math.round(
-                  ((collectedAt.getTime() - effectiveDateMeta.publishedAt.getTime()) /
-                    3600000) *
-                    10
-                ) / 10
-              )
-            : null;
-        const isBreaking =
-          effectiveDateMeta.publishedTimeAvailable &&
-          collectionLagHours !== null &&
-          collectionLagHours <= 24 &&
-          relevance.relevanceScore >= 6.5;
-        const isArchivalFeedNotice =
-          effectiveDateMeta.publishedAt !== null &&
-          collectedAt.getTime() - effectiveDateMeta.publishedAt.getTime() > 168 * 3600000;
-
-        const doc: CollectedNewsDocument = {
-          slug,
-          originalHeadline: item.headline,
-          originalUrl: item.url,
+        candidates.push({
+          item,
           canonicalUrl,
           contentHash,
           publisher,
-          originalPublishedRaw: effectiveDateMeta.originalPublishedRaw,
-          publishedAt: effectiveDateMeta.publishedAt,
-          publishedAtIso: effectiveDateMeta.publishedAtIso,
-          publishedTimeAvailable: effectiveDateMeta.publishedTimeAvailable,
-          dateKey: effectiveDateMeta.dateKey,
           collectedAt,
-          collectedAtIso: collectedAt.toISOString(),
-          collectionLagHours,
-          isBreaking,
-          location: relevance.primaryLocation,
-          matchedLocations: relevance.matchedLocations,
-          category: relevance.category,
-          intelligenceCategory: relevance.intelligenceCategory,
-          ncrClassification: relevance.ncrClassification,
-          keywords: relevance.keywords,
-          originalDescription:
-            item.description ||
-            `${item.headline} — Reported by ${publisher}. Open original source for full article.`,
-          governmentAnnouncement: relevance.governmentAnnouncement,
-          entities: relevance.entities,
-          eventCluster: null,
-          imageUrl: finalImageUrl,
-          imageSource: finalImageSource,
-          imageAttribution: finalImageUrl ? publisher : null,
-          verificationStatus: urlCheck.verificationStatus,
-          verificationNotes: urlCheck.verificationNotes,
-          urlHttpStatus: urlCheck.urlHttpStatus,
-          urlVerifiedAt: urlCheck.urlVerifiedAt,
-          language: "en",
+          originalPublishedRaw,
+          publishedAt,
+          publishedAtIso,
+          publishedTimeAvailable,
+          dateKey,
+          relevance,
+        });
+      }
+
+      // Batch DB duplicate lookup for older articles beyond the 14-day preload window
+      let newCandidates = candidates;
+      if (candidates.length > 0) {
+        const candidateUrls = candidates.map((c) => c.canonicalUrl);
+        const candidateHashes = candidates.map((c) => c.contentHash);
+        const existingDocs = await articlesCol
+          .find(
+            {
+              $or: [
+                { canonicalUrl: { $in: candidateUrls } },
+                { contentHash: { $in: candidateHashes } },
+              ],
+            },
+            { projection: { _id: 0, canonicalUrl: 1, contentHash: 1 } }
+          )
+          .toArray();
+        const existingUrls = new Set(existingDocs.map((d) => d.canonicalUrl));
+        const existingHashes = new Set(existingDocs.map((d) => d.contentHash));
+
+        newCandidates = candidates.filter((c) => {
+          if (
+            existingUrls.has(c.canonicalUrl) ||
+            existingHashes.has(c.contentHash)
+          ) {
+            srcDuplicates++;
+            return false;
+          }
+          return true;
+        });
+      }
+
+      const hitSoftDeadline =
+        collectionDeadlineMs !== null && Date.now() >= collectionDeadlineMs;
+
+      if (hitSoftDeadline && newCandidates.length > 0) {
+        sourceResults.push({
           sourceId: source.sourceId,
           sourceName: source.name,
-          collectionOrigin: isArchivalFeedNotice ? "historical_backfill" : "live",
-          historicalMethod: isArchivalFeedNotice ? "rss_feed_archive" : null,
-          backfillRange: null,
-          impactLabel: relevance.impactLabel,
-          relevanceScore: relevance.relevanceScore,
-          aiStatus: "pending",
-          aiModel: null,
-          aiProcessedAt: null,
-          aiProcessedAtIso: null,
-          aiAttempts: 0,
-          aiLastError: null,
-          aiProcessingLockAt: null,
-          aiAnalysis: null,
-        };
+          type: source.type,
+          status: "skipped",
+          parsed: cappedItems.length,
+          relevant: srcRelevant,
+          inserted: 0,
+          duplicates: srcDuplicates,
+          durationMs: fetchDurationMs + (Date.now() - processStart),
+          error: "Deferred verification to stay within pipeline time budget.",
+        });
+        itemsParsed += cappedItems.length;
+        itemsRelevant += srcRelevant;
+        duplicatesSkipped += srcDuplicates;
+        continue;
+      }
 
-        try {
-          const upsertRes = await articlesCol.updateOne(
-            { canonicalUrl },
-            { $setOnInsert: doc },
-            { upsert: true }
-          );
-          if (upsertRes.upsertedCount > 0) {
-            srcInserted++;
-            await syncArticleIntelligenceToCollections(db, doc).catch(() => null);
-          } else {
-            srcDuplicates++;
+      const ARTICLE_VERIFY_CONCURRENCY = 4;
+      let nextCandidateIdx = 0;
+
+      async function verifyAndInsertWorker() {
+        while (true) {
+          if (
+            collectionDeadlineMs !== null &&
+            Date.now() >= collectionDeadlineMs
+          ) {
+            break;
           }
-        } catch (err: unknown) {
-          // Handle unique index race on contentHash or slug gracefully as duplicate
-          const mongoErr = err as { code?: number };
-          if (mongoErr?.code === 11000) {
-            srcDuplicates++;
-          } else {
-            throw err;
+          const cIdx = nextCandidateIdx++;
+          if (cIdx >= newCandidates.length) break;
+          const candidate = newCandidates[cIdx];
+          const {
+            item,
+            canonicalUrl,
+            contentHash,
+            publisher,
+            collectedAt,
+            originalPublishedRaw,
+            publishedAt,
+            publishedAtIso,
+            publishedTimeAvailable,
+            dateKey,
+            relevance,
+          } = candidate;
+
+          // Verify source URL accessibility and resolve og:image if RSS had no image
+          const urlCheck = await verifySourceArticleUrl(item.url, {
+            sourceType: source.type,
+            needOgImage: !item.rssImageUrl,
+          });
+
+          // If official PDF notice had no date in HTML/filename, use static PDF Last-Modified header
+          const effectiveDateMeta =
+            !publishedAt &&
+            source.collectionMethod === "html_notices" &&
+            urlCheck.lastModified
+              ? normalizeDate(urlCheck.lastModified, collectedAt)
+              : {
+                  originalPublishedRaw,
+                  publishedAt,
+                  publishedAtIso,
+                  publishedTimeAvailable,
+                  dateKey,
+                };
+
+          const finalImageUrl = item.rssImageUrl ?? urlCheck.ogImageUrl ?? null;
+          const finalImageSource: ImageSourceType = item.rssImageUrl
+            ? item.rssImageSource
+            : urlCheck.ogImageUrl
+            ? "og_image"
+            : "category_fallback";
+
+          const slug = createDeterministicSlug(item.headline, canonicalUrl);
+          const collectionLagHours =
+            effectiveDateMeta.publishedTimeAvailable &&
+            effectiveDateMeta.publishedAt
+              ? Math.max(
+                  0,
+                  Math.round(
+                    ((collectedAt.getTime() -
+                      effectiveDateMeta.publishedAt.getTime()) /
+                      3600000) *
+                      10
+                  ) / 10
+                )
+              : null;
+          const isBreaking =
+            effectiveDateMeta.publishedTimeAvailable &&
+            collectionLagHours !== null &&
+            collectionLagHours <= 24 &&
+            relevance.relevanceScore >= 6.5;
+          const isArchivalFeedNotice =
+            effectiveDateMeta.publishedAt !== null &&
+            collectedAt.getTime() - effectiveDateMeta.publishedAt.getTime() >
+              168 * 3600000;
+
+          const doc: CollectedNewsDocument = {
+            slug,
+            originalHeadline: item.headline,
+            originalUrl: item.url,
+            canonicalUrl,
+            contentHash,
+            publisher,
+            originalPublishedRaw: effectiveDateMeta.originalPublishedRaw,
+            publishedAt: effectiveDateMeta.publishedAt,
+            publishedAtIso: effectiveDateMeta.publishedAtIso,
+            publishedTimeAvailable: effectiveDateMeta.publishedTimeAvailable,
+            dateKey: effectiveDateMeta.dateKey,
+            collectedAt,
+            collectedAtIso: collectedAt.toISOString(),
+            collectionLagHours,
+            isBreaking,
+            location: relevance.primaryLocation,
+            matchedLocations: relevance.matchedLocations,
+            category: relevance.category,
+            intelligenceCategory: relevance.intelligenceCategory,
+            ncrClassification: relevance.ncrClassification,
+            keywords: relevance.keywords,
+            originalDescription:
+              item.description ||
+              `${item.headline} — Reported by ${publisher}. Open original source for full article.`,
+            governmentAnnouncement: relevance.governmentAnnouncement,
+            entities: relevance.entities,
+            eventCluster: null,
+            imageUrl: finalImageUrl,
+            imageSource: finalImageSource,
+            imageAttribution: finalImageUrl ? publisher : null,
+            verificationStatus: urlCheck.verificationStatus,
+            verificationNotes: urlCheck.verificationNotes,
+            urlHttpStatus: urlCheck.urlHttpStatus,
+            urlVerifiedAt: urlCheck.urlVerifiedAt,
+            language: "en",
+            sourceId: source.sourceId,
+            sourceName: source.name,
+            isNcrRelevant: true,
+            collectionOrigin: isArchivalFeedNotice
+              ? "historical_backfill"
+              : "live",
+            historicalMethod: isArchivalFeedNotice ? "rss_feed_archive" : null,
+            backfillRange: null,
+            impactLabel: relevance.impactLabel,
+            relevanceScore: relevance.relevanceScore,
+            aiStatus: "pending",
+            aiModel: null,
+            aiProcessedAt: null,
+            aiProcessedAtIso: null,
+            aiAttempts: 0,
+            aiLastError: null,
+            aiProcessingLockAt: null,
+            aiAnalysis: null,
+          };
+
+          try {
+            const upsertRes = await articlesCol.updateOne(
+              { canonicalUrl },
+              { $setOnInsert: doc },
+              { upsert: true }
+            );
+            if (upsertRes.upsertedCount > 0) {
+              srcInserted++;
+              await syncArticleIntelligenceToCollections(db, doc).catch(
+                () => null
+              );
+            } else {
+              srcDuplicates++;
+            }
+          } catch (err: unknown) {
+            // Handle unique index race on contentHash or slug gracefully as duplicate
+            const mongoErr = err as { code?: number };
+            if (mongoErr?.code === 11000) {
+              srcDuplicates++;
+            } else {
+              throw err;
+            }
           }
         }
+      }
+
+      if (newCandidates.length > 0) {
+        await Promise.all(
+          Array.from(
+            {
+              length: Math.min(
+                ARTICLE_VERIFY_CONCURRENCY,
+                newCandidates.length
+              ),
+            },
+            () => verifyAndInsertWorker()
+          )
+        );
       }
 
       sourcesSucceeded++;
@@ -606,7 +933,7 @@ export async function runNewsCollection(
       duplicatesSkipped += srcDuplicates;
 
       const finishIso = new Date().toISOString();
-      const durationMs = Date.now() - srcStart;
+      const durationMs = fetchDurationMs + (Date.now() - processStart);
       await sourcesCol.updateOne(
         { sourceId: source.sourceId },
         {
@@ -647,7 +974,9 @@ export async function runNewsCollection(
           ? Number((err as { httpStatus?: number }).httpStatus ?? null)
           : null;
       const failIso = new Date().toISOString();
-      const durationMs = Date.now() - srcStart;
+      const durationMs =
+        (payload?.kind === "error" ? payload.durationMs : 0) +
+        (Date.now() - processStart);
 
       await sourcesCol.updateOne(
         { sourceId: source.sourceId },
@@ -679,11 +1008,6 @@ export async function runNewsCollection(
         durationMs,
         error: message.slice(0, 300),
       });
-    }
-
-    // Polite rate-limit pause between sources
-    if (source.rateLimitMs > 0) {
-      await sleep(Math.min(source.rateLimitMs, 1500));
     }
   }
 

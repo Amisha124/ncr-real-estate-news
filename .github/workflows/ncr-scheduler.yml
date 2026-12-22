@@ -2,8 +2,8 @@ name: NCR Realty News Scheduled Pipeline & 9 PM IST Digest
 
 on:
   schedule:
-    # Hourly collection -> Gemini AI -> Intelligence Sync -> Instant Breaking Alerts
-    - cron: "0 * * * *"
+    # Hourly collection -> Gemini AI -> Intelligence Sync -> Instant Breaking Alerts (offset from :00 to avoid peak queue drops)
+    - cron: "17 * * * *"
     # Daily 9:00 PM Asia/Kolkata (15:30 UTC) Digest
     - cron: "30 15 * * *"
   workflow_dispatch:
@@ -29,48 +29,136 @@ jobs:
         id: target
         run: |
           if [ "${{ github.event.schedule }}" = "30 15 * * *" ] || [ "${{ github.event.inputs.job }}" = "digest" ]; then
+            echo "job=digest" >> "$GITHUB_OUTPUT"
             echo "endpoint=/api/telegram/digest" >> "$GITHUB_OUTPUT"
             echo 'payload={}' >> "$GITHUB_OUTPUT"
           elif [ "${{ github.event_name }}" = "schedule" ]; then
+            echo "job=pipeline" >> "$GITHUB_OUTPUT"
             echo "endpoint=/api/pipeline/run" >> "$GITHUB_OUTPUT"
-            echo 'payload={"limitPerSource":20,"aiBatchSize":8,"notifyLimit":10,"skipIfRecentMinutes":45}' >> "$GITHUB_OUTPUT"
+            echo 'payload={"async":true,"limitPerSource":20,"aiBatchSize":5,"notifyLimit":10,"skipIfRecentMinutes":25}' >> "$GITHUB_OUTPUT"
           else
+            echo "job=pipeline" >> "$GITHUB_OUTPUT"
             echo "endpoint=/api/pipeline/run" >> "$GITHUB_OUTPUT"
-            echo 'payload={"limitPerSource":20,"aiBatchSize":8,"notifyLimit":10}' >> "$GITHUB_OUTPUT"
+            echo 'payload={"async":true,"limitPerSource":20,"aiBatchSize":5,"notifyLimit":10}' >> "$GITHUB_OUTPUT"
           fi
 
       - name: Wake server and verify database health
         env:
           APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
         run: |
-          if [ -z "$APP_BASE_URL" ]; then
+          CLEAN_BASE=$(printf '%s' "$APP_BASE_URL" | tr -d '\r\n ')
+          if [ -z "$CLEAN_BASE" ]; then
             echo "Missing APP_BASE_URL GitHub repository secret."
             exit 1
           fi
-          BASE="${APP_BASE_URL%/}"
-          curl -fsS --retry 3 --retry-delay 15 --max-time 30 "${BASE}/api/health/db" > /dev/null
+          case "$CLEAN_BASE" in
+            http://*|https://*) ;;
+            *) CLEAN_BASE="https://${CLEAN_BASE}" ;;
+          esac
+          BASE="${CLEAN_BASE%/}"
+          HEALTH_STATUS=$(curl -sS --retry 3 --retry-delay 15 --max-time 30 -o health.json -w "%{http_code}" "${BASE}/api/health/db" || echo "000")
+          if [ "$HEALTH_STATUS" != "200" ]; then
+            echo "DB_HEALTH_HTTP=${HEALTH_STATUS}"
+            cat health.json 2>/dev/null || true
+            exit 1
+          fi
 
-      - name: Call deployed scheduler endpoint
+      - name: Trigger scheduled endpoint and poll async completion
         env:
           APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          JOB_KIND: ${{ steps.target.outputs.job }}
         run: |
-          if [ -z "$APP_BASE_URL" ] || [ -z "$CRON_SECRET" ]; then
+          CLEAN_BASE=$(printf '%s' "$APP_BASE_URL" | tr -d '\r\n ')
+          CLEAN_SECRET=$(printf '%s' "$CRON_SECRET" | tr -d '\r\n')
+          if [ -z "$CLEAN_BASE" ] || [ -z "$CLEAN_SECRET" ]; then
             echo "Missing APP_BASE_URL or CRON_SECRET GitHub repository secret."
             exit 1
           fi
-          BASE="${APP_BASE_URL%/}"
-          STATUS=$(curl -sS --max-time 300 -o response.json -w "%{http_code}" \
-            -X POST "${BASE}${{ steps.target.outputs.endpoint }}" \
-            -H "Authorization: Bearer ${CRON_SECRET}" \
-            -H "Content-Type: application/json" \
-            -d '${{ steps.target.outputs.payload }}')
-          echo "HTTP_STATUS=${STATUS}"
-          cat response.json
-          if [ "$STATUS" -eq 409 ]; then
+          case "$CLEAN_BASE" in
+            http://*|https://*) ;;
+            *) CLEAN_BASE="https://${CLEAN_BASE}" ;;
+          esac
+          BASE="${CLEAN_BASE%/}"
+
+          call_endpoint() {
+            curl -sS --max-time 90 -o response.json -w "%{http_code}" \
+              -X POST "${BASE}${{ steps.target.outputs.endpoint }}" \
+              -H "Authorization: Bearer ${CLEAN_SECRET}" \
+              -H "x-collection-secret: ${CLEAN_SECRET}" \
+              -H "Content-Type: application/json" \
+              -d '${{ steps.target.outputs.payload }}' || echo "000"
+          }
+
+          STATUS=$(call_endpoint)
+          if [ "$STATUS" = "000" ] || [ "$STATUS" = "502" ] || [ "$STATUS" = "503" ] || [ "$STATUS" = "504" ]; then
+            echo "Transient HTTP_STATUS=${STATUS}; waiting 15s and retrying once..."
+            sleep 15
+            STATUS=$(call_endpoint)
+          fi
+
+          echo "TRIGGER_HTTP_STATUS=${STATUS}"
+          cat response.json 2>/dev/null || true
+          echo ""
+
+          if [ "$STATUS" = "409" ]; then
             echo "Another scheduled job already holds the execution lock; skipping duplicate run."
             exit 0
           fi
-          if [ "$STATUS" -ge 400 ]; then
+          if [ "$STATUS" = "000" ] || [ "$STATUS" -ge 400 ]; then
             exit 1
           fi
+
+          if [ "$JOB_KIND" = "digest" ]; then
+            exit 0
+          fi
+
+          RUN_STATUS_FIELD=$(node -e "const d=JSON.parse(require('fs').readFileSync('response.json','utf8')); console.log(d.status || '');")
+          if [ "$RUN_STATUS_FIELD" = "skipped_recent_run" ] || [ "$RUN_STATUS_FIELD" = "ok" ]; then
+            exit 0
+          fi
+
+          RUN_ID=$(node -e "const d=JSON.parse(require('fs').readFileSync('response.json','utf8')); console.log(d.runId || '');")
+          if [ -z "$RUN_ID" ]; then
+            echo "Expected runId from HTTP 202 accepted response, got none."
+            exit 1
+          fi
+
+          echo "Polling /api/pipeline/status for runId=${RUN_ID}..."
+          MAX_POLLS=32
+          i=1
+          while [ "$i" -le "$MAX_POLLS" ]; do
+            sleep 15
+            POLL_HTTP=$(curl -sS --max-time 30 -o status.json -w "%{http_code}" \
+              -H "Authorization: Bearer ${CLEAN_SECRET}" \
+              -H "x-collection-secret: ${CLEAN_SECRET}" \
+              "${BASE}/api/pipeline/status?runId=${RUN_ID}" || echo "000")
+
+            if [ "$POLL_HTTP" = "200" ]; then
+              SUMMARY=$(node -e "const d=JSON.parse(require('fs').readFileSync('status.json','utf8')); const r=d.run||{}; console.log([r.status||'', r.currentStage||'', r.durationMs||0, r.collection?.itemsInserted??0, r.ai?.succeeded??0].join('|'));")
+              CUR_STATUS=$(printf '%s' "$SUMMARY" | cut -d'|' -f1)
+              CUR_STAGE=$(printf '%s' "$SUMMARY" | cut -d'|' -f2)
+              DUR_MS=$(printf '%s' "$SUMMARY" | cut -d'|' -f3)
+              INSERTED=$(printf '%s' "$SUMMARY" | cut -d'|' -f4)
+              AI_OK=$(printf '%s' "$SUMMARY" | cut -d'|' -f5)
+              echo "[poll ${i}/${MAX_POLLS}] status=${CUR_STATUS} stage=${CUR_STAGE} durationMs=${DUR_MS} inserted=${INSERTED} aiSucceeded=${AI_OK}"
+
+              if [ "$CUR_STATUS" = "completed" ] || [ "$CUR_STATUS" = "partial" ]; then
+                cat status.json
+                echo ""
+                exit 0
+              fi
+              if [ "$CUR_STATUS" = "failed" ]; then
+                cat status.json
+                echo ""
+                exit 1
+              fi
+            else
+              echo "[poll ${i}/${MAX_POLLS}] Transient status HTTP=${POLL_HTTP}"
+            fi
+            i=$((i + 1))
+          done
+
+          echo "Pipeline polling timed out after $((MAX_POLLS * 15)) seconds for runId=${RUN_ID}."
+          cat status.json 2>/dev/null || true
+          exit 1

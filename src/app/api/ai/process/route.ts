@@ -3,6 +3,7 @@ import { NextRequest, NextResponse, connection } from "next/server";
 import { verifyAiProcessingSecret } from "@/lib/news/auth";
 import { getAiStatusSummary, runAiBatchProcessing } from "@/lib/ai/processor";
 import { isGeminiConfigured } from "@/lib/ai/geminiAnalyzer";
+import { isGroqConfigured } from "@/lib/ai/groqAnalyzer";
 import { PipelineLockError, withPipelineLock } from "@/lib/pipeline/lock";
 
 export const maxDuration = 300;
@@ -31,11 +32,11 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  if (!isGeminiConfigured()) {
+  if (!isGeminiConfigured() && !isGroqConfigured()) {
     return NextResponse.json(
       {
         status: "error",
-        message: "Gemini API key is not configured on the server.",
+        message: "Neither GEMINI_API_KEY nor GROQ_API_KEY is configured on the server.",
       },
       { status: 503 }
     );

@@ -16,13 +16,14 @@ export class PipelineLockError extends Error {
   }
 }
 
-export async function withNamedLock<T>(
+export const PIPELINE_LOCK_ID = LOCK_ID;
+
+export async function acquireNamedLock(
   lockId: string,
   ownerRunId: string,
   ttlMs: number,
-  fn: () => Promise<T>,
   errorMessage?: string
-): Promise<T> {
+): Promise<void> {
   const now = new Date();
   const lockUntil = new Date(now.getTime() + ttlMs);
 
@@ -59,11 +60,54 @@ export async function withNamedLock<T>(
     }
     throw err;
   }
+}
 
+export async function releaseNamedLock(
+  lockId: string,
+  ownerRunId: string
+): Promise<void> {
+  try {
+    const db = await getDatabase();
+    const locksCol = db.collection<PipelineLockDocument>(
+      COLLECTIONS.PIPELINE_LOCKS
+    );
+    await locksCol.deleteOne({ lockId, ownerRunId });
+  } catch {
+    // Ignore cleanup failures so background errors remain cleanly reported
+  }
+}
+
+export async function acquirePipelineLock(ownerRunId: string): Promise<void> {
+  return acquireNamedLock(LOCK_ID, ownerRunId, LOCK_TTL_MS);
+}
+
+export async function releasePipelineLock(ownerRunId: string): Promise<void> {
+  return releaseNamedLock(LOCK_ID, ownerRunId);
+}
+
+export async function isPipelineLocked(): Promise<PipelineLockDocument | null> {
+  const db = await getDatabase();
+  const locksCol = db.collection<PipelineLockDocument>(
+    COLLECTIONS.PIPELINE_LOCKS
+  );
+  return locksCol.findOne({
+    lockId: LOCK_ID,
+    lockedUntil: { $gt: new Date() },
+  });
+}
+
+export async function withNamedLock<T>(
+  lockId: string,
+  ownerRunId: string,
+  ttlMs: number,
+  fn: () => Promise<T>,
+  errorMessage?: string
+): Promise<T> {
+  await acquireNamedLock(lockId, ownerRunId, ttlMs, errorMessage);
   try {
     return await fn();
   } finally {
-    await locksCol.deleteOne({ lockId, ownerRunId });
+    await releaseNamedLock(lockId, ownerRunId);
   }
 }
 

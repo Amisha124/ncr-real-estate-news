@@ -7,6 +7,11 @@ import {
   getGeminiModelName,
   isGeminiConfigured,
 } from "@/lib/ai/geminiAnalyzer";
+import {
+  analyzeArticleWithGroq,
+  getGroqModelName,
+  isGroqConfigured,
+} from "@/lib/ai/groqAnalyzer";
 import { assignEventClusters } from "@/lib/news/clustering";
 import { syncArticleIntelligenceToCollections } from "@/lib/intelligence/persister";
 import {
@@ -55,38 +60,47 @@ function isTransientError(err: unknown): boolean {
   const status = (err as { status?: number })?.status;
   return (
     status === 500 ||
+    status === 502 ||
     status === 503 ||
+    status === 504 ||
+    msg.includes("timed out") ||
     msg.includes("timeout") ||
     msg.includes("network") ||
+    msg.includes("fetch failed") ||
     msg.includes("econnreset") ||
+    msg.includes("unavailable") ||
     msg.includes("503") ||
+    msg.includes("502") ||
     msg.includes("500")
   );
 }
 
 function sanitizeAiErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : "AI processing error";
-  // Redact any accidental key-like query params or bearer fragments
+  // Redact any accidental key-like query params, API keys, or bearer fragments
   return raw
     .replace(/key=[A-Za-z0-9_\-]+/gi, "key=[REDACTED]")
     .replace(/AIza[A-Za-z0-9_\-]+/g, "[REDACTED]")
-    .slice(0, 260);
+    .replace(/gsk_[A-Za-z0-9_\-]+/g, "[REDACTED]")
+    .replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, "Bearer [REDACTED]")
+    .slice(0, 320);
 }
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function analyzeWithBackoff(doc: CollectedNewsDocument) {
-  let attempt = 0;
-  const maxRetries = 3;
+async function runProviderWithRetries(
+  providerName: "Gemini" | "Groq",
+  invoke: () => Promise<{ model: string; analysis: NonNullable<CollectedNewsDocument["aiAnalysis"]> }>,
+  options: { maxRateRetries: number; maxTransientRetries: number }
+) {
+  let rateAttempts = 0;
+  let transientAttempts = 0;
 
   while (true) {
     try {
-      const res = await analyzeArticleWithGemini(doc);
-      // Pace sequentially (~12 RPM max with latency) to respect Gemini RPM limits
-      await sleep(1200);
-      return res;
+      return await invoke();
     } catch (err) {
       if (isQuotaError(err)) {
         const cleanMsg = sanitizeAiErrorMessage(err);
@@ -96,29 +110,116 @@ async function analyzeWithBackoff(doc: CollectedNewsDocument) {
           lower.includes("per_day") ||
           lower.includes("per day") ||
           lower.includes("daily");
-        if (!isHardDailyQuota && attempt < 2) {
-          attempt++;
+        if (!isHardDailyQuota && rateAttempts < options.maxRateRetries) {
+          rateAttempts++;
           const retryHint = cleanMsg.match(/retry\s+(?:in|after)\s+(\d+(?:\.\d+)?)s/i);
           const waitMs = retryHint
-            ? Math.min(45000, Math.ceil(Number(retryHint[1]) * 1000) + 1500)
-            : 18000 * attempt;
+            ? Math.min(20000, Math.ceil(Number(retryHint[1]) * 1000) + 1000)
+            : 6000 * rateAttempts;
           await sleep(waitMs);
           continue;
         }
-        const quotaErr = new Error(`Gemini API quota/rate limit: ${cleanMsg}`);
-        (quotaErr as Error & { isQuota: boolean }).isQuota = true;
+        const quotaErr = new Error(
+          `${providerName} API quota/rate limit: ${cleanMsg}`
+        ) as Error & { isQuota: boolean; isHardDaily: boolean };
+        quotaErr.isQuota = true;
+        quotaErr.isHardDaily = isHardDailyQuota;
         throw quotaErr;
       }
 
-      if (isTransientError(err) && attempt < maxRetries) {
-        attempt++;
-        await sleep(1000 * Math.pow(2, attempt));
+      if (isTransientError(err) && transientAttempts < options.maxTransientRetries) {
+        transientAttempts++;
+        await sleep(1000 * Math.pow(2, transientAttempts));
         continue;
       }
 
       throw err;
     }
   }
+}
+
+interface BatchFallbackState {
+  geminiHardQuotaExhausted: boolean;
+}
+
+async function analyzeWithBackoff(
+  doc: CollectedNewsDocument,
+  state: BatchFallbackState
+) {
+  const hasGemini = isGeminiConfigured();
+  const hasGroq = isGroqConfigured();
+  let geminiErrorMsg: string | null = null;
+  let geminiWasQuota = false;
+
+  if (hasGemini && !state.geminiHardQuotaExhausted) {
+    try {
+      const res = await runProviderWithRetries(
+        "Gemini",
+        () => analyzeArticleWithGemini(doc),
+        {
+          // Fast fallback to Groq when Groq is available; preserve deeper retry when solo
+          maxRateRetries: hasGroq ? 1 : 2,
+          maxTransientRetries: hasGroq ? 1 : 3,
+        }
+      );
+      await sleep(1200);
+      return { ...res, provider: "gemini" as const };
+    } catch (err) {
+      geminiErrorMsg = sanitizeAiErrorMessage(err);
+      geminiWasQuota = Boolean((err as { isQuota?: boolean })?.isQuota);
+      if ((err as { isHardDaily?: boolean })?.isHardDaily) {
+        state.geminiHardQuotaExhausted = true;
+      }
+
+      if (hasGroq) {
+        console.warn(
+          `[AI] Primary Gemini provider failed for "${doc.slug}" (${geminiErrorMsg}). Falling back to Groq (${getGroqModelName()}).`
+        );
+      } else {
+        throw err;
+      }
+    }
+  } else if (!hasGemini && hasGroq) {
+    console.warn(
+      `[AI] GEMINI_API_KEY unavailable for "${doc.slug}". Using Groq fallback (${getGroqModelName()}).`
+    );
+  } else if (hasGemini && state.geminiHardQuotaExhausted && hasGroq) {
+    geminiErrorMsg = "Gemini daily quota exhausted earlier in this run";
+    geminiWasQuota = true;
+    console.info(
+      `[AI] Skipping Gemini after daily quota exhaustion; using Groq fallback for "${doc.slug}".`
+    );
+  }
+
+  if (hasGroq) {
+    try {
+      const groqRes = await runProviderWithRetries(
+        "Groq",
+        () => analyzeArticleWithGroq(doc),
+        { maxRateRetries: 1, maxTransientRetries: 2 }
+      );
+      console.info(
+        `[AI] Groq fallback completed "${doc.slug}" (${groqRes.model}).`
+      );
+      await sleep(1200);
+      return { ...groqRes, provider: "groq" as const };
+    } catch (groqErr) {
+      const groqErrorMsg = sanitizeAiErrorMessage(groqErr);
+      const groqWasQuota = Boolean((groqErr as { isQuota?: boolean })?.isQuota);
+      const combined = new Error(
+        `Both AI providers failed — Gemini: ${geminiErrorMsg ?? "not configured"}; Groq: ${groqErrorMsg}`
+      ) as Error & { isQuota?: boolean };
+      if ((geminiWasQuota || !hasGemini) && groqWasQuota) {
+        combined.isQuota = true;
+      }
+      console.error(
+        `[AI] All providers failed for "${doc.slug}": ${combined.message}`
+      );
+      throw combined;
+    }
+  }
+
+  throw new Error(geminiErrorMsg || "No AI provider is configured.");
 }
 
 export async function getAiStatusSummary() {
@@ -162,8 +263,12 @@ export async function getAiStatusSummary() {
   const processedToday = todayRuns.reduce((sum, r) => sum + r.succeeded, 0);
 
   return {
-    configured: isGeminiConfigured(),
-    model: getGeminiModelName(),
+    configured: isGeminiConfigured() || isGroqConfigured(),
+    model: isGeminiConfigured()
+      ? getGeminiModelName()
+      : isGroqConfigured()
+      ? `groq:${getGroqModelName()}`
+      : getGeminiModelName(),
     dailyLimit,
     processedToday,
     remainingToday: Math.max(0, dailyLimit - processedToday),
@@ -188,13 +293,17 @@ export interface ProcessAiBatchOptions {
 export async function runAiBatchProcessing(
   options: ProcessAiBatchOptions = {}
 ): Promise<AiProcessingRunDocument> {
-  if (!isGeminiConfigured()) {
-    throw new Error("GEMINI_API_KEY is not configured.");
+  if (!isGeminiConfigured() && !isGroqConfigured()) {
+    throw new Error(
+      "Neither GEMINI_API_KEY nor GROQ_API_KEY is configured."
+    );
   }
 
   const startedAt = new Date();
   const dateKey = getIstDateKey(startedAt);
-  const model = getGeminiModelName();
+  const model = isGeminiConfigured()
+    ? getGeminiModelName()
+    : `groq:${getGroqModelName()}`;
   const runId = `ai-run-${startedAt.toISOString().replace(/[:.]/g, "-")}-${crypto
     .randomBytes(3)
     .toString("hex")}`;
@@ -319,10 +428,15 @@ export async function runAiBatchProcessing(
 
   let attempted = 0;
   let succeeded = 0;
+  let geminiSucceeded = 0;
+  let groqSucceeded = 0;
   let failed = 0;
   let quotaStopped = false;
   const processedSlugs: string[] = [];
   const errors: { slug: string; message: string }[] = [];
+  const fallbackState: BatchFallbackState = {
+    geminiHardQuotaExhausted: false,
+  };
 
   const queue = [...candidates];
 
@@ -353,7 +467,7 @@ export async function runAiBatchProcessing(
 
       attempted++;
       try {
-        const result = await analyzeWithBackoff(claimed);
+        const result = await analyzeWithBackoff(claimed, fallbackState);
         const finishedAt = new Date();
         const a = result.analysis;
 
@@ -445,6 +559,11 @@ export async function runAiBatchProcessing(
         }
 
         succeeded++;
+        if (result.provider === "groq") {
+          groqSucceeded++;
+        } else {
+          geminiSucceeded++;
+        }
         processedSlugs.push(claimed.slug);
       } catch (err) {
         failed++;
@@ -488,9 +607,16 @@ export async function runAiBatchProcessing(
     ? "partial"
     : "failed";
 
+  const effectiveRunModel =
+    groqSucceeded > 0 && geminiSucceeded === 0
+      ? `groq:${getGroqModelName()}`
+      : groqSucceeded > 0
+      ? `${model} (+groq:${getGroqModelName()})`
+      : model;
+
   const runDoc: AiProcessingRunDocument = {
     runId,
-    model,
+    model: effectiveRunModel,
     triggeredBy: options.triggeredBy ?? "api",
     startedAt,
     completedAt,

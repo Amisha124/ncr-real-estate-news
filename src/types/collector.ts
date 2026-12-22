@@ -631,9 +631,11 @@ export interface PipelineRunDocument {
   runId: string;
   triggeredBy: "manual" | "api";
   startedAt: Date;
-  completedAt: Date;
+  completedAt: Date | null;
   durationMs: number;
-  status: "completed" | "partial" | "failed";
+  status: "running" | "completed" | "partial" | "failed";
+  currentStage?: string;
+  errorMessage?: string | null;
   collection: {
     status: string;
     sourcesSucceeded: number;

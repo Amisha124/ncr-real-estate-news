@@ -22,10 +22,11 @@ export function verifyCollectionSecret(req: NextRequest): {
   authorized: boolean;
   configured: boolean;
 } {
-  const expected =
-    process.env.COLLECTION_SECRET || process.env.CRON_SECRET || "";
+  const secrets = [process.env.COLLECTION_SECRET, process.env.CRON_SECRET]
+    .filter((s): s is string => Boolean(s && s.trim().length > 0))
+    .map((s) => s.trim());
 
-  if (!expected) {
+  if (secrets.length === 0) {
     return { authorized: false, configured: false };
   }
 
@@ -35,13 +36,14 @@ export function verifyCollectionSecret(req: NextRequest): {
     ? authHeader.slice(7).trim()
     : "";
 
-  const provided = headerSecret || bearerSecret;
+  const provided = (headerSecret || bearerSecret).trim();
   if (!provided) {
     return { authorized: false, configured: true };
   }
 
+  const authorized = secrets.some((secret) => safeEqual(secret, provided));
   return {
-    authorized: safeEqual(expected, provided),
+    authorized,
     configured: true,
   };
 }
@@ -62,7 +64,7 @@ export function verifyAiProcessingSecret(req: NextRequest): {
     ? authHeader.slice(7).trim()
     : "";
 
-  const provided = aiHeader || collectionHeader || bearerSecret;
+  const provided = (aiHeader || collectionHeader || bearerSecret).trim();
   if (!provided) {
     return { authorized: false, configured: true };
   }

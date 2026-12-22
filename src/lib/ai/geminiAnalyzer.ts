@@ -28,6 +28,11 @@ export function isGeminiConfigured(): boolean {
   return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
 }
 
+export function getAiRequestTimeoutMs(): number {
+  const raw = Number(process.env.AI_REQUEST_TIMEOUT_MS ?? "30000");
+  return Number.isFinite(raw) && raw >= 5000 ? Math.min(Math.floor(raw), 120000) : 30000;
+}
+
 const ANALYSIS_RESPONSE_SCHEMA = {
   type: Type.OBJECT,
   properties: {
@@ -353,12 +358,13 @@ function sanitizeStringArray(arr: unknown, max = 8): string[] {
   ).slice(0, max);
 }
 
-function validateAndNormalizeAnalysis(
+export function validateAndNormalizeAnalysis(
   raw: Record<string, unknown>,
   fallbackDoc: Pick<
     CollectedNewsDocument,
     "location" | "category" | "intelligenceCategory" | "originalHeadline" | "sourceId"
-  >
+  >,
+  providerLabel = "Gemini"
 ): GeminiArticleAnalysis {
   const englishHeadline =
     typeof raw.englishHeadline === "string" && raw.englishHeadline.trim()
@@ -376,7 +382,7 @@ function validateAndNormalizeAnalysis(
     typeof raw.hindiSummary === "string" ? raw.hindiSummary.trim() : "";
 
   if (!englishSummary || !hindiSummary || !hindiHeadline) {
-    throw new Error("Gemini output missing required English or Hindi summary/headline.");
+    throw new Error(`${providerLabel} output missing required English or Hindi summary/headline.`);
   }
 
   const category: NewsCategory = NEWS_CATEGORIES.includes(
@@ -680,18 +686,8 @@ function validateAndNormalizeAnalysis(
   };
 }
 
-export async function analyzeArticleWithGemini(
-  doc: CollectedNewsDocument
-): Promise<{ model: string; analysis: GeminiArticleAnalysis }> {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
-    throw new Error("GEMINI_API_KEY is not configured on the server.");
-  }
-
-  const model = getGeminiModelName();
-  const ai = new GoogleGenAI({ apiKey });
-
-  const prompt = [
+export function buildArticleAnalysisPrompt(doc: CollectedNewsDocument): string {
+  return [
     "You are an institutional Delhi NCR real estate intelligence analyst for 'NCR Realty News'.",
     "Analyze ONLY the provided source article metadata and description below.",
     "STRICT FACTUALITY RULES:",
@@ -711,25 +707,12 @@ export async function analyzeArticleWithGemini(
     `Original Headline: ${doc.originalHeadline}`,
     `Original Description: ${doc.originalDescription}`,
   ].join("\n");
+}
 
-  const response = await ai.models.generateContent({
-    model,
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: ANALYSIS_RESPONSE_SCHEMA,
-      temperature: 0.2,
-    },
-  });
-
-  const text = response.text?.trim();
-  if (!text) {
-    throw new Error("Empty response received from Gemini model.");
-  }
-
-  const parsed = JSON.parse(text) as Record<string, unknown>;
-  const analysis = validateAndNormalizeAnalysis(parsed, doc);
-
+export function assertNormalizedAnalysisComplete(
+  analysis: GeminiArticleAnalysis,
+  providerLabel = "AI"
+): void {
   if (
     !analysis.englishHeadline ||
     analysis.englishHeadline.length < 6 ||
@@ -740,8 +723,59 @@ export async function analyzeArticleWithGemini(
     !analysis.hindiSummary ||
     analysis.hindiSummary.length < 15
   ) {
-    throw new Error("Incomplete bilingual AI summary fields returned by Gemini.");
+    throw new Error(`Incomplete bilingual AI summary fields returned by ${providerLabel}.`);
   }
+}
+
+export async function analyzeArticleWithGemini(
+  doc: CollectedNewsDocument
+): Promise<{ model: string; analysis: GeminiArticleAnalysis }> {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY is not configured on the server.");
+  }
+
+  const model = getGeminiModelName();
+  const timeoutMs = getAiRequestTimeoutMs();
+  const ai = new GoogleGenAI({ apiKey });
+  const prompt = buildArticleAnalysisPrompt(doc);
+
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error(`Gemini API request timed out after ${timeoutMs}ms.`));
+    }, timeoutMs);
+  });
+
+  let response: Awaited<ReturnType<typeof ai.models.generateContent>>;
+  try {
+    response = await Promise.race([
+      ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          abortSignal: controller.signal,
+          responseMimeType: "application/json",
+          responseSchema: ANALYSIS_RESPONSE_SCHEMA,
+          temperature: 0.2,
+        },
+      }),
+      timeoutPromise,
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+
+  const text = response.text?.trim();
+  if (!text) {
+    throw new Error("Empty response received from Gemini model.");
+  }
+
+  const parsed = JSON.parse(text) as Record<string, unknown>;
+  const analysis = validateAndNormalizeAnalysis(parsed, doc, "Gemini");
+  assertNormalizedAnalysisComplete(analysis, "Gemini");
 
   return { model, analysis };
 }
