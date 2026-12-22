@@ -1,7 +1,7 @@
 import { Db } from "mongodb";
 import { COLLECTIONS, ensureNewsIndexes } from "@/lib/news/dbIndexes";
 import { fetchWithRetry, ParsedFeedItem, parseRssOrAtomItems } from "@/lib/news/collector";
-import { getCategoryFallbackImage, isValidImageUrl } from "@/lib/news/media";
+import { isValidImageUrl } from "@/lib/news/media";
 import {
   computeContentHash,
   createDeterministicSlug,
@@ -1325,18 +1325,12 @@ export async function runControlledMasterDiscovery(
         let finalImageSource = finalImageUrl ? item.rssImageSource : "category_fallback";
         let imageAttribution: string | null = finalImageUrl
           ? `Image via ${resolvedPublisher}`
-          : "Illustration — Category-specific placeholder (publisher image unavailable)";
+          : null;
 
         if (!finalImageUrl && isValidImageUrl(verification.ogImageUrl)) {
           finalImageUrl = verification.ogImageUrl;
           finalImageSource = "og_image";
           imageAttribution = `Image via ${resolvedPublisher}`;
-        } else if (!finalImageUrl) {
-          finalImageUrl = getCategoryFallbackImage(
-            relevance.primaryLocation,
-            relevance.category,
-            item.headline
-          );
         }
 
         const doc: CollectedNewsDocument = {

@@ -2,7 +2,11 @@ import crypto from "crypto";
 import { getDatabase } from "@/lib/mongodb";
 import { fetchWithRetry, parseRssOrAtomItems } from "@/lib/news/collector";
 import { COLLECTIONS, ensureNewsIndexes } from "@/lib/news/dbIndexes";
-import { extractOgImageFromHtml, isValidImageUrl } from "@/lib/news/media";
+import {
+  extractBoundedHeadHtml,
+  extractOgImageFromHtml,
+  isValidImageUrl,
+} from "@/lib/news/media";
 import {
   computeContentHash,
   createDeterministicSlug,
@@ -341,7 +345,7 @@ async function fetchHtmlArticleMetadata(
       };
     }
 
-    const html = (await res.text()).slice(0, 90000);
+    const html = extractBoundedHeadHtml(await res.text());
     const titleTag = stripHtmlAndEntities(
       html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? ""
     )
@@ -361,7 +365,7 @@ async function fetchHtmlArticleMetadata(
       html.match(/"datePublished"\s*:\s*"([^"]+)"/i)?.[1] ||
       fallbackPublishedRaw ||
       null;
-    const ogImageUrl = extractOgImageFromHtml(html, articleUrl);
+    const ogImageUrl = extractOgImageFromHtml(html, res.url || articleUrl);
 
     return {
       ok: true,

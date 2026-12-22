@@ -21,10 +21,15 @@ export function NewsThumbnail({
   imageSource,
   className = "w-full h-full object-cover",
 }: NewsThumbnailProps) {
+  const normalizedSrc = src?.trim() ?? "";
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const isSrcFailed = Boolean(normalizedSrc) && failedSrc === normalizedSrc;
   const usingFallback =
-    !src || failedSrc === src || imageSource === "category_fallback";
-  const activeSrc = failedSrc === src ? fallbackSrc : src || fallbackSrc;
+    !normalizedSrc ||
+    isSrcFailed ||
+    imageSource === "category_fallback" ||
+    normalizedSrc.startsWith("/images/news/");
+  const activeSrc = isSrcFailed || !normalizedSrc ? fallbackSrc : normalizedSrc;
 
   return (
     <>
@@ -32,12 +37,22 @@ export function NewsThumbnail({
       <img
         src={activeSrc}
         alt={alt}
-        loading="eager"
+        loading="lazy"
         decoding="async"
         referrerPolicy="no-referrer"
+        onLoad={(e) => {
+          const img = e.currentTarget;
+          if (
+            activeSrc !== fallbackSrc &&
+            normalizedSrc &&
+            (img.naturalWidth < 140 || img.naturalHeight < 80)
+          ) {
+            setFailedSrc(normalizedSrc);
+          }
+        }}
         onError={() => {
-          if (activeSrc !== fallbackSrc) {
-            setFailedSrc(src);
+          if (activeSrc !== fallbackSrc && normalizedSrc) {
+            setFailedSrc(normalizedSrc);
           }
         }}
         className={className}

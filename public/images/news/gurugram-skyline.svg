@@ -30,5 +30,4 @@
   <path d="M0 350 Q280 295 800 330 L800 450 L0 450 Z" fill="#0F172A"/>
   <path d="M0 340 Q280 285 800 322" stroke="#60A5FA" stroke-width="4" fill="none"/>
   <path d="M0 365 Q280 315 800 348" stroke="#93C5FD" stroke-width="2" stroke-dasharray="14 10" fill="none" stroke-opacity="0.6"/>
-  <text x="36" y="48" fill="#93C5FD" font-family="sans-serif" font-size="13" font-weight="600" letter-spacing="2">GURUGRAM HIGH-RISE &amp; DWARKA EXPWY</text>
 </svg>

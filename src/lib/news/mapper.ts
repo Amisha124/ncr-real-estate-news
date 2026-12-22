@@ -1,5 +1,10 @@
 import { WithId } from "mongodb";
-import { getCategoryFallbackImage } from "@/lib/news/media";
+import {
+  decodeHtmlUrlEntities,
+  getCategoryFallbackImage,
+  isTopicMismatchedImage,
+  isValidImageUrl,
+} from "@/lib/news/media";
 import { stripHtmlAndEntities } from "@/lib/news/normalizer";
 import { formatPublishedDateTime } from "@/lib/newsHelpers";
 import {
@@ -95,9 +100,21 @@ export function mapCollectedDocToNewsArticle(
     resolvedCategory,
     decodedOriginalHeadline
   );
-  const resolvedImageUrl = doc.imageUrl || fallbackImageUrl;
-  const resolvedImageSource = doc.imageUrl
-    ? doc.imageSource ?? "rss_media"
+  const cleanedStoredImageUrl = doc.imageUrl
+    ? decodeHtmlUrlEntities(doc.imageUrl)
+    : null;
+  const hasAuthenticImage = Boolean(
+    cleanedStoredImageUrl &&
+      isValidImageUrl(cleanedStoredImageUrl) &&
+      !isTopicMismatchedImage(cleanedStoredImageUrl, decodedOriginalHeadline)
+  );
+  const resolvedImageUrl = hasAuthenticImage
+    ? cleanedStoredImageUrl!
+    : fallbackImageUrl;
+  const resolvedImageSource = hasAuthenticImage
+    ? doc.imageSource && doc.imageSource !== "category_fallback"
+      ? doc.imageSource
+      : "rss_media"
     : "category_fallback";
 
   const collectedAtIso =
@@ -212,7 +229,9 @@ export function mapCollectedDocToNewsArticle(
     readTimeMinutes: ai ? 3 : 2,
     imageUrl: resolvedImageUrl,
     fallbackImageUrl,
-    imageAttribution: doc.imageUrl ? doc.imageAttribution ?? doc.publisher : null,
+    imageAttribution: hasAuthenticImage
+      ? doc.imageAttribution ?? doc.publisher
+      : null,
     imageSource: resolvedImageSource,
     imageAlt: `${primaryLocation} — ${resolvedCategory}`,
     verificationStatus: doc.verificationStatus ?? "Publisher Reported",

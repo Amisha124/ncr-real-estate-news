@@ -1,4 +1,4 @@
-import { extractOgImageFromHtml } from "@/lib/news/media";
+import { extractBoundedHeadHtml, extractOgImageFromHtml } from "@/lib/news/media";
 import { BOT_USER_AGENT, isUrlAllowedByRobots } from "@/lib/news/robots";
 import {
   ImageSourceType,
@@ -67,11 +67,315 @@ export interface UrlVerificationResult {
   ogImageUrl: string | null;
   imageSource: ImageSourceType | null;
   lastModified?: string | null;
+  resolvedUrl?: string | null;
+}
+
+const GOOGLE_NEWS_BROWSER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+function hasSupportedImageMagicBytes(buf: Uint8Array): boolean {
+  if (buf.length < 12) return false;
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return true;
+  // PNG: 89 50 4E 47
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47
+  ) {
+    return true;
+  }
+  // WEBP: RIFF....WEBP
+  if (
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return true;
+  }
+  // GIF: GIF87a / GIF89a
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) return true;
+  return false;
 }
 
 /**
- * Verifies source URL accessibility (respecting robots.txt & timeouts) and
- * optionally extracts og:image if the article does not already have an RSS image.
+ * Resolves Google News RSS wrapper URLs (news.google.com/rss/articles/...)
+ * to the underlying publisher article URL via HTTP redirect or Google News's
+ * public batchexecute (Fbv4je) metadata lookup. Returns the original URL if
+ * resolution fails or is not a Google News wrapper link.
+ */
+export async function resolveGoogleNewsArticleUrl(
+  articleUrl: string
+): Promise<string> {
+  let parsed: URL;
+  try {
+    parsed = new URL(articleUrl);
+  } catch {
+    return articleUrl;
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (
+    !host.includes("news.google.com") ||
+    (!parsed.pathname.includes("/articles/") &&
+      !parsed.pathname.includes("/read/"))
+  ) {
+    return articleUrl;
+  }
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 6500);
+  try {
+    const res = await fetch(articleUrl, {
+      method: "GET",
+      signal: ctrl.signal,
+      redirect: "follow",
+      headers: {
+        "User-Agent": GOOGLE_NEWS_BROWSER_UA,
+        Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+      },
+      cache: "no-store",
+    });
+
+    if (res.url && !res.url.toLowerCase().includes("news.google.com")) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        // Ignore stream close errors
+      }
+      return res.url;
+    }
+
+    if (!res.ok) return articleUrl;
+    const html = await res.text();
+    const sg = html.match(/data-n-a-sg="([^"]+)"/)?.[1];
+    const ts = html.match(/data-n-a-ts="(\d+)"/)?.[1];
+    const id = html.match(/data-n-a-id="([^"]+)"/)?.[1];
+    if (!sg || !ts || !id) return articleUrl;
+
+    const payload = [
+      "garturlreq",
+      [
+        [
+          "X",
+          "X",
+          ["X", "X"],
+          null,
+          null,
+          1,
+          1,
+          "US:en",
+          null,
+          1,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0,
+          1,
+        ],
+        "X",
+        "X",
+        1,
+        [1, 1, 1],
+        1,
+        1,
+        null,
+        0,
+        0,
+        null,
+        0,
+      ],
+      id,
+      Number(ts),
+      sg,
+    ];
+    const reqBody =
+      "f.req=" +
+      encodeURIComponent(
+        JSON.stringify([[["Fbv4je", JSON.stringify(payload), null, "generic"]]])
+      );
+
+    const batchCtrl = new AbortController();
+    const batchTimer = setTimeout(() => batchCtrl.abort(), 6500);
+    try {
+      const bRes = await fetch(
+        "https://news.google.com/_/DotsSplashUi/data/batchexecute?rpcids=Fbv4je",
+        {
+          method: "POST",
+          signal: batchCtrl.signal,
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+            "User-Agent": GOOGLE_NEWS_BROWSER_UA,
+          },
+          body: reqBody,
+          cache: "no-store",
+        }
+      );
+      if (!bRes.ok) return articleUrl;
+      const bText = await bRes.text();
+      const line = bText.split("\n").find((l) => l.includes("Fbv4je"));
+      if (!line) return articleUrl;
+      const parsedOuter = JSON.parse(line) as unknown[];
+      const firstRow = Array.isArray(parsedOuter[0]) ? parsedOuter[0] : null;
+      const innerStr = typeof firstRow?.[2] === "string" ? firstRow[2] : null;
+      if (!innerStr) return articleUrl;
+      const inner = JSON.parse(innerStr) as unknown[];
+      const candidate = typeof inner[1] === "string" ? inner[1].trim() : "";
+      if (
+        candidate &&
+        /^https?:\/\//i.test(candidate) &&
+        !candidate.toLowerCase().includes("news.google.com")
+      ) {
+        return candidate;
+      }
+    } finally {
+      clearTimeout(batchTimer);
+    }
+
+    return articleUrl;
+  } catch {
+    return articleUrl;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Validates remote image health via HEAD + ranged GET fallback:
+ * rejects 4xx/5xx responses, non-image HTML responses, and < 2.5 KB stubs
+ * (such as 103 B TOI stubs and 1.4-2.4 KB 100x100 ET RSS thumbs) while
+ * passing CDNs that report Content-Length: 0 on HEAD or application/octet-stream.
+ */
+export async function verifyImageUrlHealth(imageUrl: string): Promise<boolean> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3500);
+  let needRangedGet = false;
+
+  try {
+    const res = await fetch(imageUrl, {
+      method: "HEAD",
+      signal: controller.signal,
+      redirect: "follow",
+      headers: { "User-Agent": GOOGLE_NEWS_BROWSER_UA },
+    });
+    try {
+      await res.body?.cancel();
+    } catch {
+      // Ignore stream cancel errors
+    }
+
+    if (res.status === 405) {
+      needRangedGet = true;
+    } else if (!res.ok) {
+      return false;
+    } else {
+      const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+      if (
+        contentType &&
+        !contentType.startsWith("image/") &&
+        !contentType.includes("octet-stream")
+      ) {
+        return false;
+      }
+
+      const contentLengthHeader = res.headers.get("content-length");
+      const byteLength =
+        contentLengthHeader !== null ? Number(contentLengthHeader) : null;
+
+      if (byteLength !== null && Number.isFinite(byteLength) && byteLength > 0 && byteLength < 2500) {
+        return false;
+      }
+
+      if (
+        byteLength === null ||
+        byteLength === 0 ||
+        contentType.includes("octet-stream")
+      ) {
+        needRangedGet = true;
+      }
+    }
+  } catch {
+    needRangedGet = true;
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  if (!needRangedGet) return true;
+
+  const getCtrl = new AbortController();
+  const getTimeout = setTimeout(() => getCtrl.abort(), 4500);
+  try {
+    const res = await fetch(imageUrl, {
+      method: "GET",
+      signal: getCtrl.signal,
+      redirect: "follow",
+      headers: {
+        "User-Agent": GOOGLE_NEWS_BROWSER_UA,
+        Range: "bytes=0-4095",
+      },
+      cache: "no-store",
+    });
+
+    if (!res.ok) return false;
+
+    const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+    if (
+      contentType &&
+      !contentType.startsWith("image/") &&
+      !contentType.includes("octet-stream")
+    ) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        // Ignore stream cancel errors
+      }
+      return false;
+    }
+
+    const contentRange = res.headers.get("content-range") ?? "";
+    const totalFromRange = Number(contentRange.match(/\/(\d+)$/)?.[1] ?? 0);
+    if (totalFromRange > 0 && totalFromRange < 2500) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        // Ignore stream cancel errors
+      }
+      return false;
+    }
+
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (!hasSupportedImageMagicBytes(buf)) {
+      return false;
+    }
+
+    if (res.status !== 206 && buf.length < 2500) {
+      return false;
+    }
+
+    if (totalFromRange === 0 && buf.length < 2500 && !contentRange) {
+      return false;
+    }
+
+    return true;
+  } catch {
+    return true;
+  } finally {
+    clearTimeout(getTimeout);
+  }
+}
+
+/**
+ * Verifies source URL accessibility (respecting robots.txt & timeouts),
+ * resolves Google News wrapper URLs to real publisher pages, and
+ * extracts og:image if the article does not already have an authentic image.
  * Never marks RSS stories as "Verified" unless they originate from an official
  * government/authority/RERA domain and pass URL accessibility checks.
  */
@@ -80,13 +384,15 @@ export async function verifySourceArticleUrl(
   options: {
     sourceType?: NewsSourceType;
     needOgImage?: boolean;
+    headline?: string;
   } = {}
 ): Promise<UrlVerificationResult> {
   const verifiedAt = new Date().toISOString();
+  const targetUrl = await resolveGoogleNewsArticleUrl(articleUrl);
 
   let parsed: URL;
   try {
-    parsed = new URL(articleUrl);
+    parsed = new URL(targetUrl);
   } catch {
     return {
       verificationStatus: "Source Unavailable",
@@ -95,6 +401,7 @@ export async function verifySourceArticleUrl(
       urlVerifiedAt: verifiedAt,
       ogImageUrl: null,
       imageSource: null,
+      resolvedUrl: null,
     };
   }
 
@@ -104,7 +411,7 @@ export async function verifySourceArticleUrl(
   const isEstablished = isEstablishedPublisherDomain(parsed.hostname);
 
   try {
-    const allowed = await isUrlAllowedByRobots(articleUrl);
+    const allowed = await isUrlAllowedByRobots(targetUrl);
     if (!allowed) {
       return {
         verificationStatus: isOfficial || isEstablished ? "Publisher Reported" : "Unverified",
@@ -113,40 +420,44 @@ export async function verifySourceArticleUrl(
         urlVerifiedAt: verifiedAt,
         ogImageUrl: null,
         imageSource: null,
+        resolvedUrl: targetUrl !== articleUrl ? targetUrl : null,
       };
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5500);
-
+    const timer = setTimeout(() => controller.abort(), 8000);
+    let res: Response;
     const isPdfUrl = parsed.pathname.toLowerCase().endsWith(".pdf");
     // Use GET if we need og:image on HTML pages; for PDFs use HEAD so we don't download binary streams
     const method = options.needOgImage && !isPdfUrl ? "GET" : "HEAD";
-    let res = await fetch(articleUrl, {
-      method,
-      signal: controller.signal,
-      redirect: "follow",
-      headers: {
-        "User-Agent": BOT_USER_AGENT,
-        Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-      },
-      cache: "no-store",
-    });
 
-    if (method === "HEAD" && (res.status === 405 || res.status === 403)) {
-      res = await fetch(articleUrl, {
-        method: "GET",
+    try {
+      res = await fetch(targetUrl, {
+        method,
         signal: controller.signal,
         redirect: "follow",
         headers: {
           "User-Agent": BOT_USER_AGENT,
-          ...(isPdfUrl ? { Range: "bytes=0-1023" } : {}),
+          Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
         },
         cache: "no-store",
       });
-    }
 
-    clearTimeout(timer);
+      if (method === "HEAD" && (res.status === 405 || res.status === 403)) {
+        res = await fetch(targetUrl, {
+          method: "GET",
+          signal: controller.signal,
+          redirect: "follow",
+          headers: {
+            "User-Agent": BOT_USER_AGENT,
+            ...(isPdfUrl ? { Range: "bytes=0-1023" } : {}),
+          },
+          cache: "no-store",
+        });
+      }
+    } finally {
+      clearTimeout(timer);
+    }
 
     if (res.status === 404 || res.status === 410 || res.status >= 500) {
       return {
@@ -156,14 +467,22 @@ export async function verifySourceArticleUrl(
         urlVerifiedAt: verifiedAt,
         ogImageUrl: null,
         imageSource: null,
+        resolvedUrl: targetUrl !== articleUrl ? targetUrl : null,
       };
     }
 
     const lastModified = isPdfUrl ? res.headers.get("last-modified") : null;
     let ogImageUrl: string | null = null;
     if (res.ok && options.needOgImage && !isPdfUrl) {
-      const html = (await res.text()).slice(0, 65000);
-      ogImageUrl = extractOgImageFromHtml(html, articleUrl);
+      const html = extractBoundedHeadHtml(await res.text());
+      const extracted = extractOgImageFromHtml(
+        html,
+        res.url || targetUrl,
+        options.headline ?? ""
+      );
+      if (extracted && (await verifyImageUrlHealth(extracted))) {
+        ogImageUrl = extracted;
+      }
     } else {
       // Close body stream cleanly when not reading HTML
       try {
@@ -174,6 +493,7 @@ export async function verifySourceArticleUrl(
     }
 
     if (res.ok) {
+      const resolvedOut = targetUrl !== articleUrl ? targetUrl : null;
       if (isOfficial) {
         return {
           verificationStatus: "Verified",
@@ -183,6 +503,7 @@ export async function verifySourceArticleUrl(
           ogImageUrl,
           imageSource: ogImageUrl ? "og_image" : null,
           lastModified,
+          resolvedUrl: resolvedOut,
         };
       }
       if (isEstablished) {
@@ -194,6 +515,7 @@ export async function verifySourceArticleUrl(
           ogImageUrl,
           imageSource: ogImageUrl ? "og_image" : null,
           lastModified,
+          resolvedUrl: resolvedOut,
         };
       }
       return {
@@ -206,6 +528,7 @@ export async function verifySourceArticleUrl(
         ogImageUrl,
         imageSource: ogImageUrl ? "og_image" : null,
         lastModified,
+        resolvedUrl: resolvedOut,
       };
     }
 
@@ -217,6 +540,7 @@ export async function verifySourceArticleUrl(
       urlVerifiedAt: verifiedAt,
       ogImageUrl: null,
       imageSource: null,
+      resolvedUrl: targetUrl !== articleUrl ? targetUrl : null,
     };
   } catch {
     return {

@@ -14,9 +14,17 @@ import {
 import { evaluateNcrRealtyRelevance } from "@/lib/news/relevance";
 import { assignEventClusters } from "@/lib/news/clustering";
 import { syncArticleIntelligenceToCollections } from "@/lib/intelligence/persister";
-import { extractImageFromRssItem, isValidImageUrl } from "@/lib/news/media";
+import {
+  extractImageFromRssItem,
+  isTopicMismatchedImage,
+  isValidImageUrl,
+  shouldUpgradeRssImageToOg,
+} from "@/lib/news/media";
 import { parseOfficialAuthorityHtml } from "@/lib/news/officialExtractor";
-import { verifySourceArticleUrl } from "@/lib/news/verifier";
+import {
+  verifyImageUrlHealth,
+  verifySourceArticleUrl,
+} from "@/lib/news/verifier";
 import { BOT_USER_AGENT, isUrlAllowedByRobots } from "@/lib/news/robots";
 import { syncSourceRegistry } from "@/lib/news/sources";
 import {
@@ -192,7 +200,12 @@ export function parseRssOrAtomItems(xmlText: string): ParsedFeedItem[] {
         sourceLabel && headline.endsWith(` - ${sourceLabel}`)
           ? headline.slice(0, -(` - ${sourceLabel}`).length).trim()
           : headline;
-      const img = extractImageFromRssItem(item, rawImageHtml, url);
+      const img = extractImageFromRssItem(
+        item,
+        rawImageHtml,
+        url,
+        cleanedHeadline
+      );
       if (cleanedHeadline && url) {
         items.push({
           headline: cleanedHeadline,
@@ -227,7 +240,7 @@ export function parseRssOrAtomItems(xmlText: string): ParsedFeedItem[] {
       const publishedRaw =
         stripHtmlAndEntities(extractText(entry.published ?? entry.updated)) ||
         null;
-      const img = extractImageFromRssItem(entry, rawImageHtml, url);
+      const img = extractImageFromRssItem(entry, rawImageHtml, url, headline);
       if (headline && url) {
         items.push({
           headline,
@@ -255,7 +268,7 @@ export function parseRssOrAtomItems(xmlText: string): ParsedFeedItem[] {
       const publishedRaw =
         stripHtmlAndEntities(extractText(item["dc:date"] ?? item.pubDate)) ||
         null;
-      const img = extractImageFromRssItem(item, rawDescHtml, url);
+      const img = extractImageFromRssItem(item, rawDescHtml, url, headline);
       if (headline && url) {
         items.push({
           headline,
@@ -779,10 +792,12 @@ export async function runNewsCollection(
             relevance,
           } = candidate;
 
-          // Verify source URL accessibility and resolve og:image if RSS had no image
+          // Verify source URL accessibility and resolve og:image if RSS had no image or emitted a low-res thumb stub
+          const upgradeRssThumb = shouldUpgradeRssImageToOg(item.rssImageUrl);
           const urlCheck = await verifySourceArticleUrl(item.url, {
             sourceType: source.type,
-            needOgImage: !item.rssImageUrl,
+            needOgImage: !item.rssImageUrl || upgradeRssThumb,
+            headline: item.headline,
           });
 
           // If official PDF notice had no date in HTML/filename, use static PDF Last-Modified header
@@ -799,12 +814,25 @@ export async function runNewsCollection(
                   dateKey,
                 };
 
-          const finalImageUrl = item.rssImageUrl ?? urlCheck.ogImageUrl ?? null;
-          const finalImageSource: ImageSourceType = item.rssImageUrl
-            ? item.rssImageSource
-            : urlCheck.ogImageUrl
-            ? "og_image"
-            : "category_fallback";
+          let finalImageUrl: string | null = null;
+          let finalImageSource: ImageSourceType = "category_fallback";
+
+          if (upgradeRssThumb) {
+            if (urlCheck.ogImageUrl) {
+              finalImageUrl = urlCheck.ogImageUrl;
+              finalImageSource = "og_image";
+            }
+          } else if (
+            item.rssImageUrl &&
+            !isTopicMismatchedImage(item.rssImageUrl, item.headline) &&
+            (await verifyImageUrlHealth(item.rssImageUrl))
+          ) {
+            finalImageUrl = item.rssImageUrl;
+            finalImageSource = item.rssImageSource;
+          } else if (urlCheck.ogImageUrl) {
+            finalImageUrl = urlCheck.ogImageUrl;
+            finalImageSource = "og_image";
+          }
 
           const slug = createDeterministicSlug(item.headline, canonicalUrl);
           const collectionLagHours =
