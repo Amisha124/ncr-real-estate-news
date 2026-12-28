@@ -203,41 +203,51 @@ export async function resolveGoogleNewsArticleUrl(
         JSON.stringify([[["Fbv4je", JSON.stringify(payload), null, "generic"]]])
       );
 
-    const batchCtrl = new AbortController();
-    const batchTimer = setTimeout(() => batchCtrl.abort(), 6500);
-    try {
-      const bRes = await fetch(
-        "https://news.google.com/_/DotsSplashUi/data/batchexecute?rpcids=Fbv4je",
-        {
-          method: "POST",
-          signal: batchCtrl.signal,
-          headers: {
-            "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-            "User-Agent": GOOGLE_NEWS_BROWSER_UA,
-          },
-          body: reqBody,
-          cache: "no-store",
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const batchCtrl = new AbortController();
+      const batchTimer = setTimeout(() => batchCtrl.abort(), 6500);
+      try {
+        const bRes = await fetch(
+          "https://news.google.com/_/DotsSplashUi/data/batchexecute?rpcids=Fbv4je",
+          {
+            method: "POST",
+            signal: batchCtrl.signal,
+            headers: {
+              "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+              "User-Agent": GOOGLE_NEWS_BROWSER_UA,
+            },
+            body: reqBody,
+            cache: "no-store",
+          }
+        );
+        if (bRes.ok) {
+          const bText = await bRes.text();
+          const line = bText.split("\n").find((l) => l.includes("Fbv4je"));
+          if (line) {
+            const parsedOuter = JSON.parse(line) as unknown[];
+            const firstRow = Array.isArray(parsedOuter[0]) ? parsedOuter[0] : null;
+            const innerStr = typeof firstRow?.[2] === "string" ? firstRow[2] : null;
+            if (innerStr) {
+              const inner = JSON.parse(innerStr) as unknown[];
+              const candidate = typeof inner[1] === "string" ? inner[1].trim() : "";
+              if (
+                candidate &&
+                /^https?:\/\//i.test(candidate) &&
+                !candidate.toLowerCase().includes("news.google.com")
+              ) {
+                return candidate;
+              }
+            }
+          }
         }
-      );
-      if (!bRes.ok) return articleUrl;
-      const bText = await bRes.text();
-      const line = bText.split("\n").find((l) => l.includes("Fbv4je"));
-      if (!line) return articleUrl;
-      const parsedOuter = JSON.parse(line) as unknown[];
-      const firstRow = Array.isArray(parsedOuter[0]) ? parsedOuter[0] : null;
-      const innerStr = typeof firstRow?.[2] === "string" ? firstRow[2] : null;
-      if (!innerStr) return articleUrl;
-      const inner = JSON.parse(innerStr) as unknown[];
-      const candidate = typeof inner[1] === "string" ? inner[1].trim() : "";
-      if (
-        candidate &&
-        /^https?:\/\//i.test(candidate) &&
-        !candidate.toLowerCase().includes("news.google.com")
-      ) {
-        return candidate;
+      } catch {
+        // Retry once on transient timeout/abort
+      } finally {
+        clearTimeout(batchTimer);
       }
-    } finally {
-      clearTimeout(batchTimer);
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
     }
 
     return articleUrl;
@@ -252,7 +262,8 @@ export async function resolveGoogleNewsArticleUrl(
  * Validates remote image health via HEAD + ranged GET fallback:
  * rejects 4xx/5xx responses, non-image HTML responses, and < 2.5 KB stubs
  * (such as 103 B TOI stubs and 1.4-2.4 KB 100x100 ET RSS thumbs) while
- * passing CDNs that report Content-Length: 0 on HEAD or application/octet-stream.
+ * falling back to ranged GET when CDNs return Content-Length: 0/20 on HEAD
+ * or application/octet-stream (such as Hindustan Times CDN).
  */
 export async function verifyImageUrlHealth(imageUrl: string): Promise<boolean> {
   const controller = new AbortController();
@@ -274,6 +285,10 @@ export async function verifyImageUrlHealth(imageUrl: string): Promise<boolean> {
 
     if (res.status === 405) {
       needRangedGet = true;
+    } else if (res.status === 429) {
+      // Transient CDN rate-limit (e.g. ImageKit): pause briefly and verify once via ranged GET
+      await new Promise((r) => setTimeout(r, 600));
+      needRangedGet = true;
     } else if (!res.ok) {
       return false;
     } else {
@@ -290,15 +305,13 @@ export async function verifyImageUrlHealth(imageUrl: string): Promise<boolean> {
       const byteLength =
         contentLengthHeader !== null ? Number(contentLengthHeader) : null;
 
-      if (byteLength !== null && Number.isFinite(byteLength) && byteLength > 0 && byteLength < 2500) {
-        return false;
-      }
-
       if (
         byteLength === null ||
         byteLength === 0 ||
+        (Number.isFinite(byteLength) && byteLength < 2500) ||
         contentType.includes("octet-stream")
       ) {
+        // Verify actual image bytes via ranged GET before rejecting tiny HEAD metadata (e.g. HT CDN Content-Length: 20)
         needRangedGet = true;
       }
     }
@@ -310,65 +323,96 @@ export async function verifyImageUrlHealth(imageUrl: string): Promise<boolean> {
 
   if (!needRangedGet) return true;
 
-  const getCtrl = new AbortController();
-  const getTimeout = setTimeout(() => getCtrl.abort(), 4500);
-  try {
-    const res = await fetch(imageUrl, {
-      method: "GET",
-      signal: getCtrl.signal,
-      redirect: "follow",
-      headers: {
-        "User-Agent": GOOGLE_NEWS_BROWSER_UA,
-        Range: "bytes=0-4095",
-      },
-      cache: "no-store",
-    });
+  for (let getAttempt = 0; getAttempt < 2; getAttempt++) {
+    const getCtrl = new AbortController();
+    const getTimeout = setTimeout(() => getCtrl.abort(), 5000);
+    try {
+      const res = await fetch(imageUrl, {
+        method: "GET",
+        signal: getCtrl.signal,
+        redirect: "follow",
+        headers: {
+          "User-Agent": GOOGLE_NEWS_BROWSER_UA,
+          Range: "bytes=0-4095",
+        },
+        cache: "no-store",
+      });
 
-    if (!res.ok) return false;
-
-    const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
-    if (
-      contentType &&
-      !contentType.startsWith("image/") &&
-      !contentType.includes("octet-stream")
-    ) {
-      try {
-        await res.body?.cancel();
-      } catch {
-        // Ignore stream cancel errors
+      if (res.status === 429) {
+        try {
+          await res.body?.cancel();
+        } catch {
+          // Ignore stream cancel errors
+        }
+        if (getAttempt === 0) {
+          await new Promise((r) => setTimeout(r, 700));
+          continue;
+        }
+        // Do not discard an authentic publisher OG image solely due to CDN burst 429
+        return true;
       }
-      return false;
-    }
 
-    const contentRange = res.headers.get("content-range") ?? "";
-    const totalFromRange = Number(contentRange.match(/\/(\d+)$/)?.[1] ?? 0);
-    if (totalFromRange > 0 && totalFromRange < 2500) {
-      try {
-        await res.body?.cancel();
-      } catch {
-        // Ignore stream cancel errors
+      if (!res.ok) return false;
+
+      const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+      if (
+        contentType &&
+        !contentType.startsWith("image/") &&
+        !contentType.includes("octet-stream")
+      ) {
+        try {
+          await res.body?.cancel();
+        } catch {
+          // Ignore stream cancel errors
+        }
+        return false;
       }
-      return false;
-    }
 
-    const buf = new Uint8Array(await res.arrayBuffer());
-    if (!hasSupportedImageMagicBytes(buf)) {
-      return false;
-    }
+      const contentRange = res.headers.get("content-range") ?? "";
+      const totalFromRange = Number(contentRange.match(/\/(\d+)$/)?.[1] ?? 0);
+      if (totalFromRange > 0 && totalFromRange < 2500) {
+        try {
+          await res.body?.cancel();
+        } catch {
+          // Ignore stream cancel errors
+        }
+        return false;
+      }
 
-    if (res.status !== 206 && buf.length < 2500) {
-      return false;
-    }
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (!hasSupportedImageMagicBytes(buf)) {
+        return false;
+      }
 
-    if (totalFromRange === 0 && buf.length < 2500 && !contentRange) {
-      return false;
-    }
+      if (res.status !== 206 && buf.length < 2500) {
+        return false;
+      }
 
-    return true;
-  } catch {
-    return true;
-  } finally {
-    clearTimeout(getTimeout);
+      if (totalFromRange === 0 && buf.length < 2500 && !contentRange) {
+        return false;
+      }
+
+      return true;
+    } catch {
+      return true;
+    } finally {
+      clearTimeout(getTimeout);
+    }
+  }
+
+  return true;
+}
+
+const hostRateSlots = new Map<string, number>();
+
+async function paceHostRequest(hostname: string, minGapMs = 450): Promise<void> {
+  const host = hostname.toLowerCase();
+  const now = Date.now();
+  const slot = Math.max(now, hostRateSlots.get(host) ?? now);
+  hostRateSlots.set(host, slot + minGapMs);
+  const waitMs = slot - now;
+  if (waitMs > 0) {
+    await new Promise((r) => setTimeout(r, waitMs));
   }
 }
 
@@ -430,6 +474,8 @@ export async function verifySourceArticleUrl(
     const isPdfUrl = parsed.pathname.toLowerCase().endsWith(".pdf");
     // Use GET if we need og:image on HTML pages; for PDFs use HEAD so we don't download binary streams
     const method = options.needOgImage && !isPdfUrl ? "GET" : "HEAD";
+
+    await paceHostRequest(parsed.hostname, 450);
 
     try {
       res = await fetch(targetUrl, {

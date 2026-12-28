@@ -792,11 +792,17 @@ export async function runNewsCollection(
             relevance,
           } = candidate;
 
-          // Verify source URL accessibility and resolve og:image if RSS had no image or emitted a low-res thumb stub
           const upgradeRssThumb = shouldUpgradeRssImageToOg(item.rssImageUrl);
+          const rssImageHealthy =
+            !upgradeRssThumb &&
+            Boolean(item.rssImageUrl) &&
+            !isTopicMismatchedImage(item.rssImageUrl!, item.headline) &&
+            (await verifyImageUrlHealth(item.rssImageUrl!));
+
+          // Verify source URL accessibility and resolve og:image if RSS image is missing, unhealthy, or a low-res thumb stub
           const urlCheck = await verifySourceArticleUrl(item.url, {
             sourceType: source.type,
-            needOgImage: !item.rssImageUrl || upgradeRssThumb,
+            needOgImage: !rssImageHealthy || upgradeRssThumb,
             headline: item.headline,
           });
 
@@ -817,16 +823,7 @@ export async function runNewsCollection(
           let finalImageUrl: string | null = null;
           let finalImageSource: ImageSourceType = "category_fallback";
 
-          if (upgradeRssThumb) {
-            if (urlCheck.ogImageUrl) {
-              finalImageUrl = urlCheck.ogImageUrl;
-              finalImageSource = "og_image";
-            }
-          } else if (
-            item.rssImageUrl &&
-            !isTopicMismatchedImage(item.rssImageUrl, item.headline) &&
-            (await verifyImageUrlHealth(item.rssImageUrl))
-          ) {
+          if (rssImageHealthy && item.rssImageUrl) {
             finalImageUrl = item.rssImageUrl;
             finalImageSource = item.rssImageSource;
           } else if (urlCheck.ogImageUrl) {

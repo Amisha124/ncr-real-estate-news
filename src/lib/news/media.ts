@@ -24,6 +24,11 @@ export function isGenericPlaceholderImageUrl(rawUrl: string): boolean {
     "cities_image_ai_generated",
     "gemini_generated",
     "ai_generated",
+    "/ai_",
+    "/gemin_",
+    "_ai_17",
+    "thehindu.com/theme/images/og-image",
+    "/theme/images/og-image",
     "msid-47529300",
     "nhb-logo",
     "rbi-logo",
@@ -31,7 +36,7 @@ export function isGenericPlaceholderImageUrl(rawUrl: string): boolean {
     "rera-logo",
     "site-logo",
     "brand-logo",
-    "brand-",
+    "brand_logo",
     "apple-touch-icon",
     "favicon",
     "default-image",
@@ -77,7 +82,7 @@ export function isGenericPlaceholderImageUrl(rawUrl: string): boolean {
     // Generic Google News lh3 app icons lacking high-res article asset sizing
     if (
       parsed.hostname.includes("googleusercontent.com") &&
-      (pathname.includes("news") || !pathname.includes("="))
+      (pathname.includes("news") || !pathname.includes("=") || /=s0-w\d{1,3}$/i.test(pathname))
     ) {
       return true;
     }
