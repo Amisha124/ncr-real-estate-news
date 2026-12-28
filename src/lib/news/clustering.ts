@@ -23,9 +23,50 @@ const REWRITTEN_WIRE_STOPWORDS = new Set([
   "twist", "lets", "make", "made",
 ]);
 
+const BROAD_GENERIC_ANCHOR_TOKENS = new Set([
+  "gurugram", "noida", "delhi", "greater", "faridabad", "ghaziabad", "sohna",
+  "manesar", "jewar", "bhiwadi", "yamuna", "haryana", "uttar", "pradesh",
+  "housing", "project", "projects", "property", "properties", "realty", "land",
+  "crore", "lakh", "billion", "million", "year", "years", "sector", "phase",
+  "approved", "approve", "approves", "plan", "plans", "planned", "order",
+  "orders", "ordered", "authority", "government", "report", "reports",
+  "court", "high", "home", "homes", "flat", "flats", "launch", "launched",
+  "launches", "acquire", "acquires", "acquired", "acquisition", "market",
+  "development", "developments", "developer", "developers", "builder", "builders",
+  "city", "india", "ncr",
+]);
+
 function normalizeRewrittenToken(word: string): string {
   if (word === "gurgaon") return "gurugram";
   if (word === "raw") return "undeveloped";
+  if (word === "flats" || word === "apartments" || word === "homes") {
+    return "housing";
+  }
+  if (word === "launches" || word === "launched" || word === "unveils" || word === "unveil") {
+    return "launch";
+  }
+  if (word === "demolish" || word === "demolition" || word === "razing") {
+    return "demolition";
+  }
+  if (
+    word === "approved" ||
+    word === "approve" ||
+    word === "approves" ||
+    word === "approval" ||
+    word === "clears" ||
+    word === "cleared"
+  ) {
+    return "approved";
+  }
+  if (word === "acquires" || word === "acquire" || word === "acquired" || word === "acquisition") {
+    return "acquire";
+  }
+  if (word === "orders" || word === "order" || word === "ordered" || word === "directs" || word === "directed") {
+    return "order";
+  }
+  if (word === "blaze" || word === "blazes" || word === "fires") {
+    return "fire";
+  }
   if (word === "location" || word === "locations" || word === "addresses") {
     return "address";
   }
@@ -85,10 +126,22 @@ function computeRewrittenWireMetrics(
   tokB: Set<string>,
   bgA: Set<string>,
   bgB: Set<string>
-): { tokInt: number; jaccard: number; overlapCoeff: number; bgInt: number } {
+): {
+  tokInt: number;
+  jaccard: number;
+  overlapCoeff: number;
+  bgInt: number;
+  specificAnchorInt: number;
+} {
   let tokInt = 0;
+  let specificAnchorInt = 0;
   for (const w of tokA) {
-    if (tokB.has(w)) tokInt++;
+    if (tokB.has(w)) {
+      tokInt++;
+      if (!BROAD_GENERIC_ANCHOR_TOKENS.has(w) && w.length >= 3) {
+        specificAnchorInt++;
+      }
+    }
   }
   const union = tokA.size + tokB.size - tokInt;
   const minSize = Math.min(tokA.size, tokB.size);
@@ -98,7 +151,7 @@ function computeRewrittenWireMetrics(
   for (const bg of bgA) {
     if (bgB.has(bg)) bgInt++;
   }
-  return { tokInt, jaccard, overlapCoeff, bgInt };
+  return { tokInt, jaccard, overlapCoeff, bgInt, specificAnchorInt };
 }
 
 function isDistinctOfficialNoticePair(
@@ -238,7 +291,7 @@ export async function assignEventClusters(db: Db): Promise<{
       if (isDistinctOfficialNoticePair(items[i], items[j])) continue;
 
       const daysApart = Math.abs(items[i].dateMs - items[j].dateMs) / 86400000;
-      if (!Number.isFinite(daysApart) || daysApart > 6.0) continue;
+      if (!Number.isFinite(daysApart) || daysApart > 7.5) continue;
 
       const exactNormMatch = items[i].normHeadline === items[j].normHeadline;
       const sharesSpecificArea = items[i].matchedLocations.some((loc) =>
@@ -267,12 +320,18 @@ export async function assignEventClusters(db: Db): Promise<{
           items[i].rewrittenBigrams,
           items[j].rewrittenBigrams
         );
-        if (
+        const strongWireMatch =
+          daysApart <= 6.0 &&
           rw.tokInt >= 5 &&
           rw.jaccard >= 0.34 &&
           rw.overlapCoeff >= 0.55 &&
-          rw.bgInt >= 2
-        ) {
+          rw.bgInt >= 2;
+        const conservativeAnchorMatch =
+          rw.tokInt >= 4 &&
+          rw.overlapCoeff >= 0.5 &&
+          rw.jaccard >= 0.25 &&
+          rw.specificAnchorInt >= 2;
+        if (strongWireMatch || conservativeAnchorMatch) {
           rewrittenMatch = true;
           effectiveSim = rw.jaccard;
         }
@@ -287,6 +346,25 @@ export async function assignEventClusters(db: Db): Promise<{
 
     clusters.push({ members: group, maxSim: group.length > 1 ? Math.round(maxSim * 100) / 100 : 1 });
   }
+
+  // Detect any image URL reused across distinct, unrelated clusters so generic file photos
+  // do not propagate as cluster fallback imagery.
+  const imageUrlClusterCount = new Map<string, number>();
+  for (const cluster of clusters) {
+    const clusterImages = new Set(
+      cluster.members
+        .map((m) => (m.imageSource !== "category_fallback" ? m.imageUrl?.trim() : null))
+        .filter((u): u is string => Boolean(u))
+    );
+    for (const imgUrl of clusterImages) {
+      imageUrlClusterCount.set(imgUrl, (imageUrlClusterCount.get(imgUrl) ?? 0) + 1);
+    }
+  }
+  const crossStoryDuplicateImages = new Set(
+    Array.from(imageUrlClusterCount.entries())
+      .filter(([, count]) => count >= 2)
+      .map(([imgUrl]) => imgUrl)
+  );
 
   let clustersWithMultipleReports = 0;
   let articlesUpdated = 0;
@@ -330,6 +408,7 @@ export async function assignEventClusters(db: Db): Promise<{
         (m) =>
           Boolean(m.imageUrl) &&
           m.imageSource !== "category_fallback" &&
+          !crossStoryDuplicateImages.has(m.imageUrl!.trim()) &&
           isValidImageUrl(m.imageUrl) &&
           !isTopicMismatchedImage(m.imageUrl!, m.headline, "", m.dateKey)
       )

@@ -28,7 +28,18 @@ export function isGenericPlaceholderImageUrl(rawUrl: string): boolean {
     "/gemin_",
     "_ai_17",
     "thehindu.com/theme/images/og-image",
+    "thehindu.com/theme/images/amp-og-image",
     "/theme/images/og-image",
+    "/theme/images/amp-og-image",
+    "i.ytimg.com/vi/",
+    "img.youtube.com/vi/",
+    "propscience.s3.ap-south-1.amazonaws.com/backoffice_blogs/",
+    "/client/project/front/images/face-book",
+    "stagingupsida.com/",
+    "nhb.org.in/wp-content/uploads/2022/12/pic1.jpg",
+    "/assets/font/masterplan",
+    "404-image",
+    "-unsplash-",
     "legal500.com/intelligence-og-",
     "bptp-ui-new.netlify.app/img/og-image",
     "nyoooz.com/visual-assets/library/",
@@ -73,10 +84,15 @@ export function isGenericPlaceholderImageUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(lower);
     const pathname = parsed.pathname;
+    if (pathname.endsWith("/") && pathname.length > 1) {
+      return true;
+    }
     if (
-      /\/(logo|default|placeholder|avatar|favicon|site-icon|brandmark)\.(png|jpe?g|webp|gif|ico)$/i.test(
+      /\/(?:[a-z0-9_-]*[-_])?(?:logo|default|placeholder|avatar|favicon|site-icon|brandmark)(?:[-_](?:white|dark|black|transp|transparent|header|footer|user-login|\d+x\d+).*)?\.(png|jpe?g|webp|gif|ico)$/i.test(
         pathname
-      )
+      ) ||
+      /\/white-logo-[a-z0-9_-]+\.(png|jpe?g|webp|gif)$/i.test(pathname) ||
+      (parsed.hostname.includes("the420.in") && /\/yeida-\d+\.(png|jpe?g|webp)$/i.test(pathname))
     ) {
       return true;
     }
@@ -86,14 +102,18 @@ export function isGenericPlaceholderImageUrl(rawUrl: string): boolean {
       ) ||
       /(^|\/)(section|brand)[_-]?banner\//i.test(pathname) ||
       /\/poster-[a-z0-9-]+-brand-[a-z]{2}\.(png|jpe?g|webp)$/i.test(pathname) ||
-      /-brand-(en|hi)\.(png|jpe?g|webp)$/i.test(pathname)
+      /-brand-(en|hi)\.(png|jpe?g|webp)$/i.test(pathname) ||
+      /_transp(?:-\d+)?\.(png|jpe?g|webp)$/i.test(pathname)
     ) {
       return true;
     }
     if (
       parsed.hostname.includes("propscience.s3.") &&
-      (/_\d+_law\.(png|jpe?g|webp)$/i.test(pathname) ||
-        /_\d+_\d+(?:_\d+)?\.(png|jpe?g|webp)$/i.test(pathname))
+      (/_\d+_law(?:__\d+_)?\.(png|jpe?g|webp)$/i.test(pathname) ||
+        /_\d+_\d+(?:_\d+)?(?:__\d+_)?\.(png|jpe?g|webp)$/i.test(pathname) ||
+        /_\d+_(?:expressway|airport|metro|logistics|review|robots_in_park|clean_air_initiative)(?:__\d+_)?\.(png|jpe?g|webp)$/i.test(
+          pathname
+        ))
     ) {
       return true;
     }
@@ -126,6 +146,9 @@ const OFF_TOPIC_IMAGE_TOKENS = [
   "cinema",
   "movie-review",
   "box-office",
+  "crude",
+  "crude-oil",
+  "oil-price",
 ];
 
 // Explicit non-NCR cities/states/regulators in library filenames or alt tags that
@@ -219,16 +242,57 @@ export function isTopicMismatchedImage(
     }
   }
 
-  // Recycled library graphics on Propscience S3 with stale 2020-2024 upload prefixes or mismatched topic names
+  // Reject state/regulator filename mismatches (e.g. UP-RERA graphic on Rajasthan housing article)
+  if (
+    (/\bup[-_ ]?rera\b/i.test(metadataText) || /\buttar[-_ ]?pradesh\b/i.test(metadataText)) &&
+    !/\b(up|up[-_ ]?rera|uttar[-_ ]?pradesh|noida|greater[- ]noida|ghaziabad|yamuna|jewar|yeida|gnida|lucknow)\b/i.test(
+      headline
+    )
+  ) {
+    return true;
+  }
+  if (
+    /\b(?:ha|h)rera\b/i.test(metadataText) &&
+    !/\b(harera|hrera|haryana|gurugram|gurgaon|faridabad|sohna|manesar|panchkula)\b/i.test(
+      headline
+    )
+  ) {
+    return true;
+  }
+
+  // Reject stale (>= 8 year old) Rediff library file photos reused on newer dispatches
+  if (hostLower.includes("im.rediff.com")) {
+    const rediffYear = pathAndQuery.match(/\/money\/(20\d{2})\//)?.[1];
+    const artYear = articleDateKey.match(/^(20\d{2})-/)?.[1];
+    if (rediffYear && artYear && Number(artYear) - Number(rediffYear) >= 8) {
+      return true;
+    }
+  }
+
+  // Recycled library graphics on Propscience S3 with stale upload prefixes or mismatched topic names
   if (hostLower.includes("propscience.s3.")) {
     const prefixYear = pathAndQuery.match(/\/backoffice_blogs\/(20\d{2})\d{10}_/)?.[1];
     const artYear = articleDateKey.match(/^(20\d{2})-/)?.[1];
     if (prefixYear && artYear && Number(artYear) - Number(prefixYear) >= 2) {
       return true;
     }
-    const namedTopic = pathAndQuery.match(/_\d+_([a-z]+)(?:__\d+_)?\.(?:png|jpe?g|webp)$/i)?.[1];
-    if (namedTopic && namedTopic.length >= 3 && !containsBoundedToken(headline, namedTopic)) {
-      return true;
+    const namedTopic = pathAndQuery.match(/_\d+_([a-z0-9_]+)\.(?:png|jpe?g|webp)$/i)?.[1];
+    if (namedTopic) {
+      const topicTokens = namedTopic
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((t) => t.length >= 4 && !HEADLINE_ENTITY_STOPWORDS.has(t));
+      if (topicTokens.length === 1 && !containsBoundedToken(headline, topicTokens[0])) {
+        return true;
+      }
+      if (topicTokens.length >= 2) {
+        const matchedCount = topicTokens.filter((t) =>
+          containsBoundedToken(headline, t)
+        ).length;
+        if (matchedCount < 2) {
+          return true;
+        }
+      }
     }
   }
 
@@ -613,6 +677,23 @@ function extractBodyContentImgCandidates(
 
   while ((tagMatch = imgRegex.exec(strippedChrome)) !== null && results.length < 12) {
     const attrs = tagMatch[1];
+    const rawPre = strippedChrome
+      .slice(Math.max(0, tagMatch.index - 240), tagMatch.index)
+      .toLowerCase();
+    const lastContainerClose = Math.max(
+      rawPre.lastIndexOf("</div>"),
+      rawPre.lastIndexOf("</section>")
+    );
+    const localContext =
+      lastContainerClose >= 0 ? rawPre.slice(lastContainerClose) : rawPre;
+    if (
+      /(?:sidebar|widget|related[-_ ]posts?|trending[-_ ]|behind[-_ ]the[-_ ]money|youtube[-_ ]|video[-_ ]widget)/i.test(
+        `${localContext} ${attrs}`
+      )
+    ) {
+      continue;
+    }
+
     const width = Number(attrs.match(/\bwidth=["']?(\d+)/i)?.[1] ?? 0);
     const height = Number(attrs.match(/\bheight=["']?(\d+)/i)?.[1] ?? 0);
     if ((width > 0 && width < 240) || (height > 0 && height < 130)) {

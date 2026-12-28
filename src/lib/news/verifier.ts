@@ -2,6 +2,7 @@ import {
   extractBoundedHeadHtml,
   extractImageCandidatesFromHtml,
   extractProjectImageCandidatesFromHtml,
+  isValidImageUrl,
 } from "@/lib/news/media";
 import { BOT_USER_AGENT, isUrlAllowedByRobots } from "@/lib/news/robots";
 import {
@@ -270,6 +271,7 @@ export async function resolveGoogleNewsArticleUrl(
  * or application/octet-stream (such as Hindustan Times CDN).
  */
 export async function verifyImageUrlHealth(imageUrl: string): Promise<boolean> {
+  if (!isValidImageUrl(imageUrl)) return false;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 3500);
   let needRangedGet = false;
@@ -352,8 +354,8 @@ export async function verifyImageUrlHealth(imageUrl: string): Promise<boolean> {
           await new Promise((r) => setTimeout(r, 700));
           continue;
         }
-        // Do not discard an authentic publisher OG image solely due to CDN burst 429
-        return true;
+        // Persistent HTTP 429 blocks live image rendering; reject instead of storing broken URLs
+        return false;
       }
 
       if (!res.ok) return false;
@@ -398,13 +400,13 @@ export async function verifyImageUrlHealth(imageUrl: string): Promise<boolean> {
 
       return true;
     } catch {
-      return true;
+      return false;
     } finally {
       clearTimeout(getTimeout);
     }
   }
 
-  return true;
+  return false;
 }
 
 const hostRateSlots = new Map<string, number>();
@@ -532,7 +534,7 @@ export async function verifySourceArticleUrl(
         res.url || targetUrl,
         options.headline ?? ""
       );
-      for (const candidate of candidates.slice(0, 3)) {
+      for (const candidate of candidates.slice(0, 5)) {
         if (await verifyImageUrlHealth(candidate.url)) {
           ogImageUrl = candidate.url;
           extractedImageSource =

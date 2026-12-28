@@ -95,6 +95,9 @@ export function mapCollectedDocToNewsArticle(
       )
     : doc.impactLabel;
 
+  const headlineContextForImage = `${decodedOriginalHeadline} ${
+    ai?.englishHeadline ?? ""
+  }`.trim();
   const fallbackImageUrl = getCategoryFallbackImage(
     primaryLocation,
     resolvedCategory,
@@ -108,7 +111,7 @@ export function mapCollectedDocToNewsArticle(
       isValidImageUrl(cleanedStoredImageUrl) &&
       !isTopicMismatchedImage(
         cleanedStoredImageUrl,
-        decodedOriginalHeadline,
+        headlineContextForImage,
         "",
         doc.dateKey
       )
@@ -122,7 +125,7 @@ export function mapCollectedDocToNewsArticle(
       isValidImageUrl(rawClusterImageUrl) &&
       !isTopicMismatchedImage(
         rawClusterImageUrl,
-        decodedOriginalHeadline,
+        headlineContextForImage,
         "",
         doc.dateKey
       )
