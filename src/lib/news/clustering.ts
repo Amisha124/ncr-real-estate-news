@@ -17,11 +17,57 @@ const STOPWORDS = new Set([
   "worth", "about", "around", "percent",
 ]);
 
+const REWRITTEN_WIRE_STOPWORDS = new Set([
+  ...STOPWORDS,
+  "how", "who", "what", "why", "can", "are", "between", "option", "options",
+  "twist", "lets", "make", "made",
+]);
+
+function normalizeRewrittenToken(word: string): string {
+  if (word === "gurgaon") return "gurugram";
+  if (word === "raw") return "undeveloped";
+  if (word === "location" || word === "locations" || word === "addresses") {
+    return "address";
+  }
+  if (
+    word === "changes" ||
+    word === "change" ||
+    word === "corrections" ||
+    word === "correction"
+  ) {
+    return "correction";
+  }
+  if (word === "civic" || word === "body" || word === "mcg") {
+    return "municipal";
+  }
+  return word;
+}
+
 function tokenizeHeadline(text: string): Set<string> {
   const words = normalizeHeadlineForDedup(text)
     .split(/\s+/)
     .filter((w) => w.length >= 2 && !STOPWORDS.has(w));
   return new Set(words);
+}
+
+function tokenizeRewrittenWire(text: string): Set<string> {
+  const words = normalizeHeadlineForDedup(text)
+    .split(/\s+/)
+    .map(normalizeRewrittenToken)
+    .filter((w) => w.length >= 2 && !REWRITTEN_WIRE_STOPWORDS.has(w));
+  return new Set(words);
+}
+
+function extractRewrittenBigrams(text: string): Set<string> {
+  const words = normalizeHeadlineForDedup(text)
+    .split(/\s+/)
+    .map(normalizeRewrittenToken)
+    .filter((w) => w.length >= 2);
+  const bg = new Set<string>();
+  for (let i = 0; i < words.length - 1; i++) {
+    bg.add(`${words[i]} ${words[i + 1]}`);
+  }
+  return bg;
 }
 
 function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
@@ -32,6 +78,27 @@ function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
   }
   const union = a.size + b.size - intersection;
   return union === 0 ? 0 : intersection / union;
+}
+
+function computeRewrittenWireMetrics(
+  tokA: Set<string>,
+  tokB: Set<string>,
+  bgA: Set<string>,
+  bgB: Set<string>
+): { tokInt: number; jaccard: number; overlapCoeff: number; bgInt: number } {
+  let tokInt = 0;
+  for (const w of tokA) {
+    if (tokB.has(w)) tokInt++;
+  }
+  const union = tokA.size + tokB.size - tokInt;
+  const minSize = Math.min(tokA.size, tokB.size);
+  const jaccard = union === 0 ? 0 : tokInt / union;
+  const overlapCoeff = minSize === 0 ? 0 : tokInt / minSize;
+  let bgInt = 0;
+  for (const bg of bgA) {
+    if (bgB.has(bg)) bgInt++;
+  }
+  return { tokInt, jaccard, overlapCoeff, bgInt };
 }
 
 function isDistinctOfficialNoticePair(
@@ -134,12 +201,14 @@ export async function assignEventClusters(db: Db): Promise<{
   }
 
   const items = docs.map((d) => {
-    const rawHead = stripHeadlineSuffixes(d.aiAnalysis?.englishHeadline || d.originalHeadline);
+    // Always preserve originalHeadline for matching & event clustering when AI headline rewords entities
+    const rawHead = stripHeadlineSuffixes(d.originalHeadline || d.aiAnalysis?.englishHeadline || "");
+    const displayHead = stripHeadlineSuffixes(d.aiAnalysis?.englishHeadline || d.originalHeadline);
     return {
       slug: d.slug,
       sourceId: d.sourceId ?? "",
       url: d.originalUrl ?? "",
-      headline: rawHead,
+      headline: displayHead,
       normHeadline: normalizeHeadlineForDedup(rawHead),
       publisher: d.publisher,
       verificationStatus: d.verificationStatus ?? "Publisher Reported",
@@ -151,6 +220,8 @@ export async function assignEventClusters(db: Db): Promise<{
       imageSource: d.imageSource ?? "category_fallback",
       dateMs: d.publishedAt ? new Date(d.publishedAt).getTime() : Date.parse(`${d.dateKey}T12:00:00Z`),
       tokens: tokenizeHeadline(rawHead),
+      rewrittenTokens: tokenizeRewrittenWire(rawHead),
+      rewrittenBigrams: extractRewrittenBigrams(rawHead),
     };
   });
 
@@ -168,21 +239,46 @@ export async function assignEventClusters(db: Db): Promise<{
       if (isDistinctOfficialNoticePair(items[i], items[j])) continue;
 
       const daysApart = Math.abs(items[i].dateMs - items[j].dateMs) / 86400000;
-      if (Number.isFinite(daysApart) && daysApart > 4.5) continue;
+      if (!Number.isFinite(daysApart) || daysApart > 6.0) continue;
 
       const exactNormMatch = items[i].normHeadline === items[j].normHeadline;
+      const sharesSpecificArea = items[i].matchedLocations.some((loc) =>
+        items[j].matchedLocations.includes(loc)
+      );
       const sharesArea =
         items[i].location === items[j].location ||
         items[i].location === "Delhi" ||
         items[j].location === "Delhi" ||
-        items[i].matchedLocations.some((loc) => items[j].matchedLocations.includes(loc));
+        sharesSpecificArea;
       if (!exactNormMatch && !sharesArea) continue;
 
       const sim = exactNormMatch ? 1 : jaccardSimilarity(items[i].tokens, items[j].tokens);
-      if (exactNormMatch || sim >= 0.45) {
+      const primaryMatch = daysApart <= 4.5 && (exactNormMatch || sim >= 0.45);
+
+      let rewrittenMatch = false;
+      let effectiveSim = sim;
+      if (!primaryMatch && sharesSpecificArea) {
+        const rw = computeRewrittenWireMetrics(
+          items[i].rewrittenTokens,
+          items[j].rewrittenTokens,
+          items[i].rewrittenBigrams,
+          items[j].rewrittenBigrams
+        );
+        if (
+          rw.tokInt >= 5 &&
+          rw.jaccard >= 0.34 &&
+          rw.overlapCoeff >= 0.55 &&
+          rw.bgInt >= 2
+        ) {
+          rewrittenMatch = true;
+          effectiveSim = rw.jaccard;
+        }
+      }
+
+      if (primaryMatch || rewrittenMatch) {
         visited.add(j);
         group.push(items[j]);
-        maxSim = Math.min(1, Math.max(sim, exactNormMatch ? 1 : sim));
+        maxSim = Math.min(1, Math.max(effectiveSim, exactNormMatch ? 1 : effectiveSim));
       }
     }
 
@@ -235,6 +331,13 @@ export async function assignEventClusters(db: Db): Promise<{
           !isTopicMismatchedImage(m.imageUrl!, m.headline, "", m.dateKey)
       )
       .sort((a, b) => {
+        const editorialTrust = (u: string) => {
+          const low = u.toLowerCase();
+          if (low.includes("propscience.s3.") || low.includes("urbanacres.in/")) return 0;
+          return 1;
+        };
+        const diffTrust = editorialTrust(b.imageUrl!) - editorialTrust(a.imageUrl!);
+        if (diffTrust !== 0) return diffTrust;
         const srcRank = (s: string) =>
           s === "og_image" ? 3 : s === "rss_media" ? 2 : s === "publisher_image" ? 1 : 0;
         const diffSrc = srcRank(b.imageSource) - srcRank(a.imageSource);
