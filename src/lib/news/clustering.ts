@@ -201,15 +201,14 @@ export async function assignEventClusters(db: Db): Promise<{
   }
 
   const items = docs.map((d) => {
-    // Always preserve originalHeadline for matching & event clustering when AI headline rewords entities
-    const rawHead = stripHeadlineSuffixes(d.originalHeadline || d.aiAnalysis?.englishHeadline || "");
     const displayHead = stripHeadlineSuffixes(d.aiAnalysis?.englishHeadline || d.originalHeadline);
+    const rawOrigHead = stripHeadlineSuffixes(d.originalHeadline || displayHead);
     return {
       slug: d.slug,
       sourceId: d.sourceId ?? "",
       url: d.originalUrl ?? "",
       headline: displayHead,
-      normHeadline: normalizeHeadlineForDedup(rawHead),
+      normHeadline: normalizeHeadlineForDedup(displayHead),
       publisher: d.publisher,
       verificationStatus: d.verificationStatus ?? "Publisher Reported",
       descLength: (d.originalDescription ?? "").length,
@@ -219,9 +218,9 @@ export async function assignEventClusters(db: Db): Promise<{
       imageUrl: d.imageUrl ?? null,
       imageSource: d.imageSource ?? "category_fallback",
       dateMs: d.publishedAt ? new Date(d.publishedAt).getTime() : Date.parse(`${d.dateKey}T12:00:00Z`),
-      tokens: tokenizeHeadline(rawHead),
-      rewrittenTokens: tokenizeRewrittenWire(rawHead),
-      rewrittenBigrams: extractRewrittenBigrams(rawHead),
+      tokens: tokenizeHeadline(displayHead),
+      rewrittenTokens: tokenizeRewrittenWire(rawOrigHead),
+      rewrittenBigrams: extractRewrittenBigrams(rawOrigHead),
     };
   });
 
@@ -257,7 +256,11 @@ export async function assignEventClusters(db: Db): Promise<{
 
       let rewrittenMatch = false;
       let effectiveSim = sim;
-      if (!primaryMatch && sharesSpecificArea) {
+      if (
+        !primaryMatch &&
+        sharesSpecificArea &&
+        items[i].publisher.toLowerCase() !== items[j].publisher.toLowerCase()
+      ) {
         const rw = computeRewrittenWireMetrics(
           items[i].rewrittenTokens,
           items[j].rewrittenTokens,
