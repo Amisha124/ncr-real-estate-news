@@ -1,7 +1,11 @@
 import { Db } from "mongodb";
 import { COLLECTIONS, ensureNewsIndexes } from "@/lib/news/dbIndexes";
 import { fetchWithRetry, ParsedFeedItem, parseRssOrAtomItems } from "@/lib/news/collector";
-import { isValidImageUrl } from "@/lib/news/media";
+import {
+  isTopicMismatchedImage,
+  isValidImageUrl,
+  shouldUpgradeRssImageToOg,
+} from "@/lib/news/media";
 import {
   computeContentHash,
   createDeterministicSlug,
@@ -12,7 +16,11 @@ import {
 } from "@/lib/news/normalizer";
 import { evaluateNcrRealtyRelevance } from "@/lib/news/relevance";
 import { isUrlAllowedByRobots } from "@/lib/news/robots";
-import { verifySourceArticleUrl } from "@/lib/news/verifier";
+import {
+  extractAndVerifyProjectHeroImage,
+  verifyImageUrlHealth,
+  verifySourceArticleUrl,
+} from "@/lib/news/verifier";
 import {
   DISCOVERY_SOURCE_INVENTORY,
   DiscoveryMethod,
@@ -995,7 +1003,7 @@ export async function runControlledMasterDiscovery(
 
         const existingProj = await projectsCol.findOne(
           { projectKey },
-          { projection: { projectKey: 1, originalSourceUrls: 1 } }
+          { projection: { projectKey: 1, originalSourceUrls: 1, imageUrl: 1 } }
         );
         const alreadyHasUrl =
           existingProj?.originalSourceUrls?.includes(item.url) ||
@@ -1004,6 +1012,16 @@ export async function runControlledMasterDiscovery(
         if (alreadyHasUrl) {
           return { sourceId: item.source.sourceId, kind: "duplicate" as const };
         }
+
+        const verifiedHeroImage =
+          existingProj?.imageUrl && isValidImageUrl(existingProj.imageUrl)
+            ? null
+            : await extractAndVerifyProjectHeroImage(
+                item.url,
+                rawCandidateName,
+                devName,
+                pageRes.text
+              );
 
         const sourceToken = `official-sitemap-${item.source.sourceId}-${projectKey.slice(-8)}`;
         const histEntry = {
@@ -1048,6 +1066,13 @@ export async function runControlledMasterDiscovery(
               contradictionDetected: false,
               contradictionNotes: null,
               requiresManualVerification: false,
+              ...(verifiedHeroImage
+                ? {
+                    imageUrl: verifiedHeroImage,
+                    imageSource: "official_builder" as const,
+                    imageAttribution: `${devName} Official`,
+                  }
+                : {}),
               lastUpdatedAtIso: nowIso,
             },
             $addToSet: {
@@ -1316,20 +1341,37 @@ export async function runControlledMasterDiscovery(
         }
 
         const slug = createDeterministicSlug(item.headline, canonicalUrl);
+        const upgradeRssThumb = shouldUpgradeRssImageToOg(item.rssImageUrl);
+        const rssImgOk =
+          !upgradeRssThumb &&
+          isValidImageUrl(item.rssImageUrl) &&
+          !isTopicMismatchedImage(item.rssImageUrl!, item.headline, "", normDate.dateKey) &&
+          (await verifyImageUrlHealth(item.rssImageUrl!));
+
         const verification = await verifySourceArticleUrl(item.url, {
           sourceType: "publication",
-          needOgImage: !isValidImageUrl(item.rssImageUrl),
+          needOgImage: !rssImgOk || upgradeRssThumb,
+          headline: item.headline,
         });
 
-        let finalImageUrl = isValidImageUrl(item.rssImageUrl) ? item.rssImageUrl : null;
+        let finalImageUrl = rssImgOk ? item.rssImageUrl : null;
         let finalImageSource = finalImageUrl ? item.rssImageSource : "category_fallback";
         let imageAttribution: string | null = finalImageUrl
           ? `Image via ${resolvedPublisher}`
           : null;
 
-        if (!finalImageUrl && isValidImageUrl(verification.ogImageUrl)) {
+        if (
+          !finalImageUrl &&
+          isValidImageUrl(verification.ogImageUrl) &&
+          !isTopicMismatchedImage(
+            verification.ogImageUrl,
+            item.headline,
+            "",
+            normDate.dateKey
+          )
+        ) {
           finalImageUrl = verification.ogImageUrl;
-          finalImageSource = "og_image";
+          finalImageSource = verification.imageSource ?? "og_image";
           imageAttribution = `Image via ${resolvedPublisher}`;
         }
 

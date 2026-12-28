@@ -39,6 +39,8 @@ import {
   NewsArticle,
   ProjectLifecycleStatus,
 } from "@/types/news";
+import { NewsThumbnail } from "@/components/news/NewsThumbnail";
+import { getCategoryFallbackImage } from "@/lib/news/media";
 
 type HubTab =
   | "projects"
@@ -727,11 +729,55 @@ export function IntelligenceHubClient({
                 {filteredProjects.length} matching projects
               </div>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {filteredProjects.slice(0, visibleProjectsCount).map((proj) => (
+                {filteredProjects.slice(0, visibleProjectsCount).map((proj) => {
+                  const fallbackImg =
+                    proj.fallbackImageUrl ??
+                    getCategoryFallbackImage(
+                      proj.city || proj.location,
+                      proj.segmentCategory === "Commercial" ||
+                        proj.segmentCategory === "Industrial"
+                        ? "Market Developments"
+                        : "Top Developments",
+                      `${proj.projectName} ${proj.projectType} ${proj.sectorOrLocality ?? ""} residential housing`
+                    );
+                  const activeImg = proj.imageUrl || fallbackImg;
+                  const thumbSource =
+                    proj.imageSource && proj.imageSource !== "category_fallback"
+                      ? proj.imageSource === "official_builder"
+                        ? "publisher_image"
+                        : "og_image"
+                      : "category_fallback";
+
+                  return (
                 <article
                   key={proj.projectKey}
-                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5 space-y-3"
+                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden flex flex-col"
                 >
+                  <div className="relative w-full aspect-[16/9] bg-[#002B2B] overflow-hidden">
+                    <NewsThumbnail
+                      src={activeImg}
+                      fallbackSrc={fallbackImg}
+                      imageSource={thumbSource}
+                      alt={`${proj.projectName} — ${proj.developer} (${proj.city || proj.location})`}
+                    />
+                    <div className="absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-slate-950/75 to-transparent pointer-events-none" />
+                    <div className="absolute top-2.5 left-2.5 flex flex-wrap items-center gap-1.5">
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-950/80 text-slate-100 text-[11px] font-semibold">
+                        <MapPin className="w-3 h-3 text-[#E5AD45]" />
+                        {proj.city || proj.location}
+                      </span>
+                    </div>
+                    <span className="absolute top-2.5 right-2.5 px-2.5 py-0.5 rounded-full border border-[#E5AD45]/50 bg-[#003B3B]/95 text-[#F4D58D] text-[11px] font-bold">
+                      {proj.status}
+                    </span>
+                    {proj.imageAttribution && thumbSource !== "category_fallback" && (
+                      <span className="absolute bottom-2 left-2.5 text-[10px] font-medium text-slate-200 truncate max-w-[72%]">
+                        {proj.imageAttribution}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="p-4 sm:p-5 space-y-3 flex-1 flex flex-col justify-between">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#E6F0EE] text-[#003B3B] dark:bg-[#064949] dark:text-[#F4D58D] text-[11px] font-bold">
@@ -749,9 +795,6 @@ export function IntelligenceHubClient({
                       </span>
                       <VerificationBadge label={getEffectiveVerificationLabel(proj)} />
                     </div>
-                    <span className="px-2.5 py-0.5 rounded-full border border-[#E5AD45]/50 bg-[#003B3B] text-[#F4D58D] text-[11px] font-bold">
-                      {proj.status}
-                    </span>
                   </div>
 
                   <div>
@@ -865,8 +908,10 @@ export function IntelligenceHubClient({
                       </Link>
                     ) : null}
                   </div>
+                  </div>
                 </article>
-              ))}
+                  );
+                })}
               </div>
               {visibleProjectsCount < filteredProjects.length && (
                 <div className="flex justify-center pt-2">

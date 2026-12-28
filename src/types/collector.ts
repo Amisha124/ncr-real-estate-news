@@ -480,6 +480,10 @@ export interface RealEstateProjectDocument {
   originalSourceUrls?: string[];
   publishers?: string[];
   sourceArticleIds: string[];
+  imageUrl?: string | null;
+  imageSource?: "official_builder" | "linked_article" | "category_fallback";
+  imageAttribution?: string | null;
+  fallbackImageUrl?: string;
   history: IntelligenceHistoryEntry[];
   firstSeenAtIso: string;
   lastUpdatedAtIso: string;

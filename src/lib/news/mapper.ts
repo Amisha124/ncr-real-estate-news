@@ -106,15 +106,38 @@ export function mapCollectedDocToNewsArticle(
   const hasAuthenticImage = Boolean(
     cleanedStoredImageUrl &&
       isValidImageUrl(cleanedStoredImageUrl) &&
-      !isTopicMismatchedImage(cleanedStoredImageUrl, decodedOriginalHeadline)
+      !isTopicMismatchedImage(
+        cleanedStoredImageUrl,
+        decodedOriginalHeadline,
+        "",
+        doc.dateKey
+      )
+  );
+  const rawClusterImageUrl = doc.eventCluster?.clusterImageUrl
+    ? decodeHtmlUrlEntities(doc.eventCluster.clusterImageUrl)
+    : null;
+  const hasValidClusterFallback = Boolean(
+    !hasAuthenticImage &&
+      rawClusterImageUrl &&
+      isValidImageUrl(rawClusterImageUrl) &&
+      !isTopicMismatchedImage(
+        rawClusterImageUrl,
+        decodedOriginalHeadline,
+        "",
+        doc.dateKey
+      )
   );
   const resolvedImageUrl = hasAuthenticImage
     ? cleanedStoredImageUrl!
+    : hasValidClusterFallback
+    ? rawClusterImageUrl!
     : fallbackImageUrl;
   const resolvedImageSource = hasAuthenticImage
     ? doc.imageSource && doc.imageSource !== "category_fallback"
       ? doc.imageSource
       : "rss_media"
+    : hasValidClusterFallback
+    ? "publisher_image"
     : "category_fallback";
 
   const collectedAtIso =
@@ -231,6 +254,8 @@ export function mapCollectedDocToNewsArticle(
     fallbackImageUrl,
     imageAttribution: hasAuthenticImage
       ? doc.imageAttribution ?? doc.publisher
+      : hasValidClusterFallback
+      ? `${doc.eventCluster?.clusterImagePublisher ?? "Syndicated Partner"} (Same-Event Photo)`
       : null,
     imageSource: resolvedImageSource,
     imageAlt: `${primaryLocation} — ${resolvedCategory}`,

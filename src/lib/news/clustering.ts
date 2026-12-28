@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { AnyBulkWriteOperation, Db } from "mongodb";
 import { COLLECTIONS } from "@/lib/news/dbIndexes";
+import { isTopicMismatchedImage, isValidImageUrl } from "@/lib/news/media";
 import { normalizeHeadlineForDedup, stripHeadlineSuffixes } from "@/lib/news/normalizer";
 import {
   classifyIntelligenceCategory,
@@ -75,6 +76,8 @@ export async function assignEventClusters(db: Db): Promise<{
           intelligenceCategory: 1,
           entities: 1,
           governmentAnnouncement: 1,
+          imageUrl: 1,
+          imageSource: 1,
           aiAnalysis: 1,
         },
       }
@@ -143,6 +146,9 @@ export async function assignEventClusters(db: Db): Promise<{
       descLength: (d.originalDescription ?? "").length,
       location: d.location,
       matchedLocations: d.matchedLocations ?? [d.location],
+      dateKey: d.dateKey,
+      imageUrl: d.imageUrl ?? null,
+      imageSource: d.imageSource ?? "category_fallback",
       dateMs: d.publishedAt ? new Date(d.publishedAt).getTime() : Date.parse(`${d.dateKey}T12:00:00Z`),
       tokens: tokenizeHeadline(rawHead),
     };
@@ -219,6 +225,23 @@ export async function assignEventClusters(db: Db): Promise<{
         ? "Syndicated"
         : "Related";
 
+    // Select the highest-trust authentic photograph within this event cluster as sibling fallback
+    const bestImageMember = [...cluster.members]
+      .filter(
+        (m) =>
+          Boolean(m.imageUrl) &&
+          m.imageSource !== "category_fallback" &&
+          isValidImageUrl(m.imageUrl) &&
+          !isTopicMismatchedImage(m.imageUrl!, m.headline, "", m.dateKey)
+      )
+      .sort((a, b) => {
+        const srcRank = (s: string) =>
+          s === "og_image" ? 3 : s === "rss_media" ? 2 : s === "publisher_image" ? 1 : 0;
+        const diffSrc = srcRank(b.imageSource) - srcRank(a.imageSource);
+        if (diffSrc !== 0) return diffSrc;
+        return b.descLength - a.descLength;
+      })[0];
+
     for (const member of cluster.members) {
       const relatedSlugs = slugs.filter((s) => s !== member.slug);
       clusterOps.push({
@@ -237,6 +260,8 @@ export async function assignEventClusters(db: Db): Promise<{
                   cluster.members.length > 1 && member.slug !== canonicalMember.slug,
                 matchConfidence,
                 similarityScore: cluster.members.length > 1 ? cluster.maxSim : null,
+                clusterImageUrl: bestImageMember?.imageUrl ?? null,
+                clusterImagePublisher: bestImageMember?.publisher ?? null,
               },
             },
           },

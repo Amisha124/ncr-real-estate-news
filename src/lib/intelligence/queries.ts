@@ -2,6 +2,11 @@ import { getDatabase } from "@/lib/mongodb";
 import { COLLECTIONS, ensureNewsIndexes } from "@/lib/news/dbIndexes";
 import { mapCollectedDocToNewsArticle } from "@/lib/news/mapper";
 import {
+  getCategoryFallbackImage,
+  isTopicMismatchedImage,
+  isValidImageUrl,
+} from "@/lib/news/media";
+import {
   auditAllBuildersMaster,
   auditAllProjectsEvidence,
   runIntelligenceDatabaseAudit,
@@ -196,13 +201,22 @@ export function computeMasterCoverageStats(
   };
 }
 
+function resolveProjectFallbackImage(p: RealEstateProjectDocument): string {
+  const hint = `${p.projectName} ${p.projectType} ${p.segmentCategory ?? ""} ${p.sectorOrLocality ?? ""} residential housing`;
+  const cat =
+    p.segmentCategory === "Commercial" || p.segmentCategory === "Industrial"
+      ? "Market Developments"
+      : "Top Developments";
+  return getCategoryFallbackImage(p.city || p.location, cat, hint);
+}
+
 export async function loadIntelligenceHubData() {
   try {
     const db = await getDatabase();
     await ensureNewsIndexes(db);
 
     const [
-      projects,
+      rawProjects,
       builders,
       authorities,
       landDevelopments,
@@ -268,6 +282,86 @@ export async function loadIntelligenceHubData() {
       auditAllBuildersMaster(db),
       getDiscoveryCheckpoints(db),
     ]);
+
+    const linkedArticleSlugs = Array.from(
+      new Set(
+        rawProjects.flatMap((p) =>
+          (p.sourceArticleIds ?? []).filter(
+            (id) => id && !id.startsWith("official-sitemap-")
+          )
+        )
+      )
+    );
+    const linkedArticleDocs =
+      linkedArticleSlugs.length > 0
+        ? await db
+            .collection<CollectedNewsDocument>(COLLECTIONS.NEWS_ARTICLES)
+            .find(
+              { slug: { $in: linkedArticleSlugs } },
+              {
+                projection: {
+                  _id: 0,
+                  slug: 1,
+                  imageUrl: 1,
+                  imageSource: 1,
+                  imageAttribution: 1,
+                  publisher: 1,
+                  originalHeadline: 1,
+                  dateKey: 1,
+                },
+              }
+            )
+            .toArray()
+        : [];
+    const linkedArticleMap = new Map(linkedArticleDocs.map((a) => [a.slug, a]));
+
+    const projects: RealEstateProjectDocument[] = rawProjects.map((p) => {
+      const fallbackImageUrl = resolveProjectFallbackImage(p);
+      const storedValid =
+        p.imageUrl && isValidImageUrl(p.imageUrl) ? p.imageUrl : null;
+      if (storedValid) {
+        return {
+          ...p,
+          imageUrl: storedValid,
+          imageSource:
+            p.imageSource && p.imageSource !== "category_fallback"
+              ? p.imageSource
+              : "official_builder",
+          fallbackImageUrl,
+        };
+      }
+
+      for (const slug of p.sourceArticleIds ?? []) {
+        const linked = linkedArticleMap.get(slug);
+        if (
+          linked?.imageUrl &&
+          linked.imageSource !== "category_fallback" &&
+          isValidImageUrl(linked.imageUrl) &&
+          !isTopicMismatchedImage(
+            linked.imageUrl,
+            linked.originalHeadline ?? p.projectName,
+            "",
+            linked.dateKey ?? ""
+          )
+        ) {
+          return {
+            ...p,
+            imageUrl: linked.imageUrl,
+            imageSource: "linked_article",
+            imageAttribution: linked.imageAttribution ?? linked.publisher,
+            fallbackImageUrl,
+          };
+        }
+      }
+
+      return {
+        ...p,
+        imageUrl: fallbackImageUrl,
+        imageSource: "category_fallback",
+        imageAttribution: null,
+        fallbackImageUrl,
+      };
+    });
 
     const recentArticles: NewsArticle[] = rawRecentDocs.map(mapCollectedDocToNewsArticle);
     const coverage = computeMasterCoverageStats(projects, builders);

@@ -29,6 +29,15 @@ export function isGenericPlaceholderImageUrl(rawUrl: string): boolean {
     "_ai_17",
     "thehindu.com/theme/images/og-image",
     "/theme/images/og-image",
+    "legal500.com/intelligence-og-",
+    "bptp-ui-new.netlify.app/img/og-image",
+    "nyoooz.com/visual-assets/library/",
+    "/visual-assets/library/",
+    "nyoooz.com/api/og",
+    "/api/og?",
+    "story_image_bank",
+    "propscience.com/asset/images/backoffice/advertise/",
+    "images/seo/seo.",
     "msid-47529300",
     "nhb-logo",
     "rbi-logo",
@@ -75,7 +84,16 @@ export function isGenericPlaceholderImageUrl(rawUrl: string): boolean {
       /\/(section|category|default|fallback)[_-]?(banner|image|thumb|logo)\.(png|jpe?g|webp|gif)$/i.test(
         pathname
       ) ||
-      /(^|\/)(section|brand)[_-]?banner\//i.test(pathname)
+      /(^|\/)(section|brand)[_-]?banner\//i.test(pathname) ||
+      /\/poster-[a-z0-9-]+-brand-[a-z]{2}\.(png|jpe?g|webp)$/i.test(pathname) ||
+      /-brand-(en|hi)\.(png|jpe?g|webp)$/i.test(pathname)
+    ) {
+      return true;
+    }
+    if (
+      parsed.hostname.includes("propscience.s3.") &&
+      (/_\d+_law\.(png|jpe?g|webp)$/i.test(pathname) ||
+        /_\d+_\d+(?:_\d+)?\.(png|jpe?g|webp)$/i.test(pathname))
     ) {
       return true;
     }
@@ -110,6 +128,33 @@ const OFF_TOPIC_IMAGE_TOKENS = [
   "box-office",
 ];
 
+// Explicit non-NCR cities/states/regulators in library filenames or alt tags that
+// indicate a recycled cross-region wire graphic unless also mentioned in the headline.
+const CROSS_REGION_MISMATCH_TOKENS = [
+  "sebi",
+  "chandigarh",
+  "manimajra",
+  "maharashtra",
+  "maharera",
+  "pimpri",
+  "chinchwad",
+  "rajasthan",
+  "jaipur",
+  "udaipur",
+  "barmer",
+  "kota",
+  "bihar",
+  "karnataka",
+  "mumbai",
+  "pune",
+  "bengaluru",
+  "bangalore",
+  "hyderabad",
+  "chennai",
+  "kolkata",
+  "ahmedabad",
+];
+
 function containsBoundedToken(text: string, token: string): boolean {
   const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const regex = new RegExp(`(?:^|[^a-z0-9])${escaped}(?:[^a-z0-9]|$)`, "i");
@@ -117,22 +162,40 @@ function containsBoundedToken(text: string, token: string): boolean {
 }
 
 /**
- * Rejects unmistakable off-topic wire/library photographs (e.g., NEET exam photos
- * attached to a Delhi High Court or builder story) without false-positive substring rejections.
+ * Rejects unmistakable off-topic wire/library photographs, AI-illustration alt labels,
+ * and cross-state/stale recycled stock filenames without false-positive substring rejections.
  */
 export function isTopicMismatchedImage(
   imageUrl: string,
   headline = "",
-  altText = ""
+  altText = "",
+  articleDateKey = ""
 ): boolean {
+  const altLower = altText.toLowerCase();
+  if (
+    altLower.includes("ai-generated") ||
+    altLower.includes("ai generated") ||
+    altLower.trim().startsWith("poster:")
+  ) {
+    return true;
+  }
+
   if (!headline.trim()) return false;
 
   let pathAndQuery = imageUrl;
+  let hostLower = "";
   try {
     const parsed = new URL(imageUrl);
+    hostLower = parsed.hostname.toLowerCase();
     pathAndQuery = `${parsed.pathname} ${parsed.search}`;
   } catch {
     // Use raw string fallback if unparsable
+  }
+
+  try {
+    pathAndQuery = decodeURIComponent(pathAndQuery);
+  } catch {
+    // Keep undecoded string if malformed percent encoding
   }
 
   const metadataText = `${pathAndQuery} ${altText}`.trim();
@@ -143,6 +206,28 @@ export function isTopicMismatchedImage(
       containsBoundedToken(metadataText, token) &&
       !containsBoundedToken(headline, token)
     ) {
+      return true;
+    }
+  }
+
+  for (const token of CROSS_REGION_MISMATCH_TOKENS) {
+    if (
+      containsBoundedToken(metadataText, token) &&
+      !containsBoundedToken(headline, token)
+    ) {
+      return true;
+    }
+  }
+
+  // Recycled library graphics on Propscience S3 with stale 2020-2024 upload prefixes or mismatched topic names
+  if (hostLower.includes("propscience.s3.")) {
+    const prefixYear = pathAndQuery.match(/\/backoffice_blogs\/(20\d{2})\d{10}_/)?.[1];
+    const artYear = articleDateKey.match(/^(20\d{2})-/)?.[1];
+    if (prefixYear && artYear && Number(artYear) - Number(prefixYear) >= 2) {
+      return true;
+    }
+    const namedTopic = pathAndQuery.match(/_\d+_([a-z]+)(?:__\d+_)?\.(?:png|jpe?g|webp)$/i)?.[1];
+    if (namedTopic && namedTopic.length >= 3 && !containsBoundedToken(headline, namedTopic)) {
       return true;
     }
   }
@@ -434,12 +519,183 @@ function extractMetaContent(html: string, key: string): string {
   return html.match(p1)?.[1] ?? html.match(p2)?.[1] ?? "";
 }
 
-export function extractOgImageFromHtml(
+export interface HtmlImageCandidate {
+  url: string;
+  source: "og_image" | "twitter_image" | "link_image_src" | "json_ld" | "body_img";
+  altText: string;
+  width: number;
+  height: number;
+  score: number;
+}
+
+const HEADLINE_ENTITY_STOPWORDS = new Set([
+  "the", "and", "for", "with", "from", "that", "this", "into", "over", "under",
+  "after", "near", "new", "says", "said", "gets", "will", "have", "been",
+  "delhi", "ncr", "india", "news", "real", "estate", "property", "latest",
+  "crore", "lakh", "plan", "plans", "gets", "work", "over", "amid", "after",
+]);
+
+function extractEntityTokensForImageMatch(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length >= 4 && !HEADLINE_ENTITY_STOPWORDS.has(w))
+    .slice(0, 12);
+}
+
+function scoreImageCandidate(
+  url: string,
+  source: HtmlImageCandidate["source"],
+  altText: string,
+  width: number,
+  height: number,
+  headline: string
+): number {
+  let score =
+    source === "og_image"
+      ? 60
+      : source === "twitter_image"
+      ? 55
+      : source === "json_ld"
+      ? 50
+      : source === "link_image_src"
+      ? 45
+      : 35;
+
+  if (width >= 800 || height >= 450) score += 15;
+  else if (width >= 400 || height >= 220) score += 8;
+
+  const lowerUrl = url.toLowerCase();
+  const metaBlob = `${lowerUrl} ${altText.toLowerCase()}`;
+  const headlineTokens = extractEntityTokensForImageMatch(headline);
+  let matches = 0;
+  for (const tok of headlineTokens) {
+    if (metaBlob.includes(tok)) matches++;
+  }
+  score += Math.min(24, matches * 8);
+
+  if (
+    lowerUrl.includes("the420.in/wp-content/uploads/") &&
+    /\/yeida-\d+\.(png|jpe?g|webp)$/i.test(lowerUrl)
+  ) {
+    score -= 30;
+  }
+  if (lowerUrl.includes("urbanacres.in/")) {
+    score -= 10;
+  }
+  if (lowerUrl.includes("propscience.s3.")) {
+    score -= 25;
+  }
+
+  return score;
+}
+
+function extractBodyContentImgCandidates(
+  html: string,
+  articleUrl: string,
+  headline: string
+): HtmlImageCandidate[] {
+  const articleSectionMatch =
+    html.match(/<article\b[\s\S]*?<\/article>/i)?.[0] ??
+    html.match(/<main\b[\s\S]*?<\/main>/i)?.[0] ??
+    html;
+
+  const strippedChrome = articleSectionMatch
+    .replace(/<header\b[\s\S]*?<\/header>/gi, " ")
+    .replace(/<nav\b[\s\S]*?<\/nav>/gi, " ")
+    .replace(/<footer\b[\s\S]*?<\/footer>/gi, " ")
+    .replace(/<aside\b[\s\S]*?<\/aside>/gi, " ");
+
+  const results: HtmlImageCandidate[] = [];
+  const imgRegex = /<img\b([^>]+)>/gi;
+  let tagMatch: RegExpExecArray | null;
+
+  while ((tagMatch = imgRegex.exec(strippedChrome)) !== null && results.length < 12) {
+    const attrs = tagMatch[1];
+    const width = Number(attrs.match(/\bwidth=["']?(\d+)/i)?.[1] ?? 0);
+    const height = Number(attrs.match(/\bheight=["']?(\d+)/i)?.[1] ?? 0);
+    if ((width > 0 && width < 240) || (height > 0 && height < 130)) {
+      continue;
+    }
+
+    const altText = attrs.match(/\balt=["']([^"']*)["']/i)?.[1] ?? "";
+    const candidate =
+      attrs.match(/\bdata-src=["']([^"']+)["']/i)?.[1] ??
+      attrs.match(/\bdata-lazy-src=["']([^"']+)["']/i)?.[1] ??
+      attrs.match(/\bdata-original=["']([^"']+)["']/i)?.[1] ??
+      attrs.match(/\bsrc=["']([^"']+)["']/i)?.[1] ??
+      attrs.match(/\bsrcset=["']([^"']+)["']/i)?.[1]?.split(",")[0]?.trim().split(/\s+/)[0] ??
+      null;
+    if (!candidate) continue;
+
+    // Decode Next.js image optimization wrappers (/_next/image?url=...)
+    let normalizedCandidate = decodeHtmlUrlEntities(candidate);
+    if (normalizedCandidate.includes("/_next/image?")) {
+      try {
+        const parsedNext = new URL(normalizedCandidate, articleUrl);
+        const innerUrl = parsedNext.searchParams.get("url");
+        if (innerUrl) normalizedCandidate = decodeHtmlUrlEntities(innerUrl);
+      } catch {
+        // Keep raw candidate
+      }
+    }
+
+    const resolved = articleUrl
+      ? resolveImageUrl(normalizedCandidate, articleUrl)
+      : isValidImageUrl(normalizedCandidate)
+      ? normalizedCandidate
+      : null;
+    if (!resolved || isTopicMismatchedImage(resolved, headline, altText)) {
+      continue;
+    }
+
+    results.push({
+      url: resolved,
+      source: "body_img",
+      altText,
+      width,
+      height,
+      score: scoreImageCandidate(resolved, "body_img", altText, width, height, headline),
+    });
+  }
+
+  return results;
+}
+
+/**
+ * Extracts and ranks multiple authentic image candidates from HTML
+ * (og:image, twitter:image, link[image_src], JSON-LD, and article body <img> tags).
+ */
+export function extractImageCandidatesFromHtml(
   html: string,
   articleUrl: string,
   headline = ""
-): string | null {
-  if (!html) return null;
+): HtmlImageCandidate[] {
+  if (!html) return [];
+
+  const seen = new Set<string>();
+  const candidates: HtmlImageCandidate[] = [];
+  const pushCandidate = (
+    rawCandidate: string,
+    source: HtmlImageCandidate["source"],
+    altText = "",
+    width = 0,
+    height = 0
+  ) => {
+    const resolved = resolveImageUrl(rawCandidate, articleUrl);
+    if (!resolved || seen.has(resolved)) return;
+    if (isTopicMismatchedImage(resolved, headline, altText)) return;
+    seen.add(resolved);
+    candidates.push({
+      url: resolved,
+      source,
+      altText,
+      width,
+      height,
+      score: scoreImageCandidate(resolved, source, altText, width, height, headline),
+    });
+  };
 
   const ogWidth = Number(extractMetaContent(html, "og:image:width") || 0);
   const ogHeight = Number(extractMetaContent(html, "og:image:height") || 0);
@@ -460,53 +716,78 @@ export function extractOgImageFromHtml(
     for (const regex of ogPatterns) {
       let match: RegExpExecArray | null;
       while ((match = regex.exec(html)) !== null) {
-        const candidate = match[1];
-        if (candidate) {
-          const resolved = resolveImageUrl(candidate, articleUrl);
-          if (resolved && !isTopicMismatchedImage(resolved, headline, ogAlt)) {
-            return resolved;
-          }
-        }
+        if (match[1]) pushCandidate(match[1], "og_image", ogAlt, ogWidth, ogHeight);
       }
     }
   }
 
-  const secondaryPatterns = [
-    /<meta[^>]+name=["']twitter:image:src["'][^>]+content=["']([^"']+)["']/gi,
-    /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']twitter:image:src["']/gi,
-    /<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/gi,
-    /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']twitter:image["']/gi,
-    /<meta[^>]+property=["']twitter:image["'][^>]+content=["']([^"']+)["']/gi,
-    /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']twitter:image["']/gi,
-    /<link[^>]+rel=["']image_src["'][^>]+href=["']([^"']+)["']/gi,
-    /<link[^>]+href=["']([^"']+)["'][^>]+rel=["']image_src["']/gi,
+  const secondaryPatterns: Array<[RegExp, HtmlImageCandidate["source"]]> = [
+    [/<meta[^>]+name=["']twitter:image:src["'][^>]+content=["']([^"']+)["']/gi, "twitter_image"],
+    [/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']twitter:image:src["']/gi, "twitter_image"],
+    [/<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/gi, "twitter_image"],
+    [/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']twitter:image["']/gi, "twitter_image"],
+    [/<meta[^>]+property=["']twitter:image["'][^>]+content=["']([^"']+)["']/gi, "twitter_image"],
+    [/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']twitter:image["']/gi, "twitter_image"],
+    [/<link[^>]+rel=["']image_src["'][^>]+href=["']([^"']+)["']/gi, "link_image_src"],
+    [/<link[^>]+href=["']([^"']+)["'][^>]+rel=["']image_src["']/gi, "link_image_src"],
   ];
 
   const twitterAlt = extractMetaContent(html, "twitter:image:alt");
-  for (const regex of secondaryPatterns) {
+  for (const [regex, srcType] of secondaryPatterns) {
     let match: RegExpExecArray | null;
     while ((match = regex.exec(html)) !== null) {
-      const candidate = match[1];
-      if (candidate) {
-        const resolved = resolveImageUrl(candidate, articleUrl);
-        if (
-          resolved &&
-          !isTopicMismatchedImage(resolved, headline, twitterAlt)
-        ) {
-          return resolved;
-        }
-      }
+      if (match[1]) pushCandidate(match[1], srcType, srcType === "twitter_image" ? twitterAlt : "");
     }
   }
 
   for (const jsonLdCandidate of extractJsonLdImages(html)) {
-    const resolved = resolveImageUrl(jsonLdCandidate, articleUrl);
-    if (resolved && !isTopicMismatchedImage(resolved, headline)) {
-      return resolved;
+    pushCandidate(jsonLdCandidate, "json_ld");
+  }
+
+  for (const bodyImg of extractBodyContentImgCandidates(html, articleUrl, headline)) {
+    if (!seen.has(bodyImg.url)) {
+      seen.add(bodyImg.url);
+      candidates.push(bodyImg);
     }
   }
 
-  return null;
+  return candidates.sort((a, b) => b.score - a.score);
+}
+
+/**
+ * Extracts ranked candidate images for official real-estate developer project pages,
+ * supporting Open Graph, Twitter, JSON-LD, Next.js _next/image hero assets, and body renders
+ * while filtering navigation icons, generic brand logos, and ISO badges.
+ */
+export function extractProjectImageCandidatesFromHtml(
+  html: string,
+  pageUrl: string,
+  projectName = "",
+  developerName = ""
+): HtmlImageCandidate[] {
+  const hint = `${projectName} ${developerName} residential commercial elevation banner facade`.trim();
+  return extractImageCandidatesFromHtml(html, pageUrl, hint).filter((c) => {
+    const lower = c.url.toLowerCase();
+    return (
+      !lower.includes("iso.") &&
+      !lower.includes("menu.") &&
+      !lower.includes("close.") &&
+      !lower.includes("google-review") &&
+      !lower.includes("whatsapp") &&
+      !lower.includes("project-random") &&
+      !lower.includes("thumbnail-bg") &&
+      !lower.includes("new-delhi.webp")
+    );
+  });
+}
+
+export function extractOgImageFromHtml(
+  html: string,
+  articleUrl: string,
+  headline = ""
+): string | null {
+  const ranked = extractImageCandidatesFromHtml(html, articleUrl, headline);
+  return ranked[0]?.url ?? null;
 }
 
 /**

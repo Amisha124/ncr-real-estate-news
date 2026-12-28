@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { Db } from "mongodb";
 import { COLLECTIONS, ensureNewsIndexes } from "@/lib/news/dbIndexes";
+import { isTopicMismatchedImage, isValidImageUrl } from "@/lib/news/media";
 import {
   classifyIntelligenceCategory,
   detectGovernmentAnnouncement,
@@ -556,7 +557,18 @@ export async function syncArticleIntelligenceToCollections(
 
     const existing = await projectsCol.findOne(
       { projectKey },
-      { projection: { sourceArticleIds: 1, status: 1, latestDevelopmentDate: 1, masterVerificationLabel: 1 } }
+      { projection: { sourceArticleIds: 1, status: 1, latestDevelopmentDate: 1, masterVerificationLabel: 1, imageUrl: 1, imageSource: 1 } }
+    );
+    const usableArticleImage =
+      doc.imageUrl &&
+      doc.imageSource !== "category_fallback" &&
+      isValidImageUrl(doc.imageUrl) &&
+      !isTopicMismatchedImage(doc.imageUrl, headline, "", doc.dateKey)
+        ? doc.imageUrl
+        : null;
+    const shouldAttachArticleImage = Boolean(
+      usableArticleImage &&
+        (!existing?.imageUrl || existing.imageSource !== "official_builder")
     );
     const alreadyLinked = existing?.sourceArticleIds?.includes(doc.slug) ?? false;
     const resolvedStatus =
@@ -664,6 +676,13 @@ export async function syncArticleIntelligenceToCollections(
               ? `Conflicting lifecycle signals across sources (${existing?.status} vs. ${resolvedStatus} on ${doc.dateKey}).`
               : null),
           requiresManualVerification: Boolean(conflict || confidence === "Low"),
+          ...(shouldAttachArticleImage && usableArticleImage
+            ? {
+                imageUrl: usableArticleImage,
+                imageSource: "linked_article" as const,
+                imageAttribution: doc.imageAttribution ?? doc.publisher,
+              }
+            : {}),
           lastUpdatedAtIso: nowIso,
         },
         $addToSet: {

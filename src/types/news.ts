@@ -103,6 +103,8 @@ export interface EventClusterInfo {
   isSyndicatedSecondary?: boolean;
   matchConfidence?: "Exact" | "Syndicated" | "Related" | null;
   similarityScore?: number | null;
+  clusterImageUrl?: string | null;
+  clusterImagePublisher?: string | null;
 }
 
 export type ImpactLabel =

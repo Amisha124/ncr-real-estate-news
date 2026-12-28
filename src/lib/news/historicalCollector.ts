@@ -5,7 +5,9 @@ import { COLLECTIONS, ensureNewsIndexes } from "@/lib/news/dbIndexes";
 import {
   extractBoundedHeadHtml,
   extractOgImageFromHtml,
+  isTopicMismatchedImage,
   isValidImageUrl,
+  shouldUpgradeRssImageToOg,
 } from "@/lib/news/media";
 import {
   computeContentHash,
@@ -17,7 +19,10 @@ import {
 } from "@/lib/news/normalizer";
 import { evaluateNcrRealtyRelevance } from "@/lib/news/relevance";
 import { BOT_USER_AGENT, isUrlAllowedByRobots } from "@/lib/news/robots";
-import { verifySourceArticleUrl } from "@/lib/news/verifier";
+import {
+  verifyImageUrlHealth,
+  verifySourceArticleUrl,
+} from "@/lib/news/verifier";
 import {
   BackfillSourceSummary,
   CollectedNewsDocument,
@@ -365,7 +370,7 @@ async function fetchHtmlArticleMetadata(
       html.match(/"datePublished"\s*:\s*"([^"]+)"/i)?.[1] ||
       fallbackPublishedRaw ||
       null;
-    const ogImageUrl = extractOgImageFromHtml(html, res.url || articleUrl);
+    const ogImageUrl = extractOgImageFromHtml(html, res.url || articleUrl, headline);
 
     return {
       ok: true,
@@ -947,6 +952,17 @@ export async function runHistoricalBackfill(
       seenUrls.add(canonicalUrl);
       seenHashes.add(contentHash);
 
+      if (
+        rssOrOgImage &&
+        (shouldUpgradeRssImageToOg(rssOrOgImage) ||
+          !isValidImageUrl(rssOrOgImage) ||
+          isTopicMismatchedImage(rssOrOgImage, headline, "", dateInfo.dateKey) ||
+          !(await verifyImageUrlHealth(rssOrOgImage)))
+      ) {
+        rssOrOgImage = null;
+        imageSource = "category_fallback";
+      }
+
       const urlCheck =
         alreadyVerifiedHttpStatus !== null && alreadyVerifiedHttpStatus < 400
           ? {
@@ -963,13 +979,19 @@ export async function runHistoricalBackfill(
           : await verifySourceArticleUrl(candidate.url, {
               sourceType: candidate.sourceConfig.type,
               needOgImage: !rssOrOgImage,
+              headline,
             });
 
-      const finalImageUrl = rssOrOgImage ?? urlCheck.ogImageUrl ?? null;
+      const candidateOg =
+        urlCheck.ogImageUrl &&
+        !isTopicMismatchedImage(urlCheck.ogImageUrl, headline, "", dateInfo.dateKey)
+          ? urlCheck.ogImageUrl
+          : null;
+      const finalImageUrl = rssOrOgImage ?? candidateOg ?? null;
       const finalImageSource: ImageSourceType = rssOrOgImage
         ? imageSource
-        : urlCheck.ogImageUrl
-        ? "og_image"
+        : candidateOg
+        ? urlCheck.imageSource ?? "og_image"
         : "category_fallback";
 
       const now = new Date();

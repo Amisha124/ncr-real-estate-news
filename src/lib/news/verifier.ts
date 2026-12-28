@@ -1,4 +1,8 @@
-import { extractBoundedHeadHtml, extractOgImageFromHtml } from "@/lib/news/media";
+import {
+  extractBoundedHeadHtml,
+  extractImageCandidatesFromHtml,
+  extractProjectImageCandidatesFromHtml,
+} from "@/lib/news/media";
 import { BOT_USER_AGENT, isUrlAllowedByRobots } from "@/lib/news/robots";
 import {
   ImageSourceType,
@@ -519,15 +523,22 @@ export async function verifySourceArticleUrl(
 
     const lastModified = isPdfUrl ? res.headers.get("last-modified") : null;
     let ogImageUrl: string | null = null;
+    let extractedImageSource: ImageSourceType | null = null;
     if (res.ok && options.needOgImage && !isPdfUrl) {
-      const html = extractBoundedHeadHtml(await res.text());
-      const extracted = extractOgImageFromHtml(
-        html,
+      const fullHtml = await res.text();
+      const headSlice = extractBoundedHeadHtml(fullHtml, 220000);
+      const candidates = extractImageCandidatesFromHtml(
+        headSlice,
         res.url || targetUrl,
         options.headline ?? ""
       );
-      if (extracted && (await verifyImageUrlHealth(extracted))) {
-        ogImageUrl = extracted;
+      for (const candidate of candidates.slice(0, 3)) {
+        if (await verifyImageUrlHealth(candidate.url)) {
+          ogImageUrl = candidate.url;
+          extractedImageSource =
+            candidate.source === "body_img" ? "publisher_image" : "og_image";
+          break;
+        }
       }
     } else {
       // Close body stream cleanly when not reading HTML
@@ -547,7 +558,7 @@ export async function verifySourceArticleUrl(
           urlHttpStatus: res.status,
           urlVerifiedAt: verifiedAt,
           ogImageUrl,
-          imageSource: ogImageUrl ? "og_image" : null,
+          imageSource: extractedImageSource,
           lastModified,
           resolvedUrl: resolvedOut,
         };
@@ -559,7 +570,7 @@ export async function verifySourceArticleUrl(
           urlHttpStatus: res.status,
           urlVerifiedAt: verifiedAt,
           ogImageUrl,
-          imageSource: ogImageUrl ? "og_image" : null,
+          imageSource: extractedImageSource,
           lastModified,
           resolvedUrl: resolvedOut,
         };
@@ -572,7 +583,7 @@ export async function verifySourceArticleUrl(
         urlHttpStatus: res.status,
         urlVerifiedAt: verifiedAt,
         ogImageUrl,
-        imageSource: ogImageUrl ? "og_image" : null,
+        imageSource: extractedImageSource,
         lastModified,
         resolvedUrl: resolvedOut,
       };
@@ -598,4 +609,65 @@ export async function verifySourceArticleUrl(
       imageSource: null,
     };
   }
+}
+
+/**
+ * Extracts and health-verifies a genuine hero/OG image from an already-fetched
+ * or permitted official developer project page, respecting robots.txt and rate pacing.
+ */
+export async function extractAndVerifyProjectHeroImage(
+  pageUrl: string,
+  projectName: string,
+  developerName: string,
+  prefetchedHtml?: string
+): Promise<string | null> {
+  let html = prefetchedHtml;
+  let effectiveUrl = pageUrl;
+
+  if (!html) {
+    let parsed: URL;
+    try {
+      parsed = new URL(pageUrl);
+    } catch {
+      return null;
+    }
+    const allowed = await isUrlAllowedByRobots(pageUrl);
+    if (!allowed) return null;
+
+    await paceHostRequest(parsed.hostname, 450);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 7500);
+    try {
+      const res = await fetch(pageUrl, {
+        method: "GET",
+        signal: ctrl.signal,
+        redirect: "follow",
+        headers: {
+          "User-Agent": BOT_USER_AGENT,
+          Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        },
+        cache: "no-store",
+      });
+      if (!res.ok) return null;
+      effectiveUrl = res.url || pageUrl;
+      html = await res.text();
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const candidates = extractProjectImageCandidatesFromHtml(
+    html.slice(0, 260000),
+    effectiveUrl,
+    projectName,
+    developerName
+  );
+  for (const candidate of candidates.slice(0, 3)) {
+    if (await verifyImageUrlHealth(candidate.url)) {
+      return candidate.url;
+    }
+  }
+  return null;
 }

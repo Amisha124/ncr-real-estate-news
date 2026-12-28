@@ -796,7 +796,7 @@ export async function runNewsCollection(
           const rssImageHealthy =
             !upgradeRssThumb &&
             Boolean(item.rssImageUrl) &&
-            !isTopicMismatchedImage(item.rssImageUrl!, item.headline) &&
+            !isTopicMismatchedImage(item.rssImageUrl!, item.headline, "", dateKey) &&
             (await verifyImageUrlHealth(item.rssImageUrl!));
 
           // Verify source URL accessibility and resolve og:image if RSS image is missing, unhealthy, or a low-res thumb stub
@@ -826,9 +826,17 @@ export async function runNewsCollection(
           if (rssImageHealthy && item.rssImageUrl) {
             finalImageUrl = item.rssImageUrl;
             finalImageSource = item.rssImageSource;
-          } else if (urlCheck.ogImageUrl) {
+          } else if (
+            urlCheck.ogImageUrl &&
+            !isTopicMismatchedImage(
+              urlCheck.ogImageUrl,
+              item.headline,
+              "",
+              effectiveDateMeta.dateKey
+            )
+          ) {
             finalImageUrl = urlCheck.ogImageUrl;
-            finalImageSource = "og_image";
+            finalImageSource = urlCheck.imageSource ?? "og_image";
           }
 
           const slug = createDeterministicSlug(item.headline, canonicalUrl);
