@@ -7,6 +7,7 @@ import {
 import { getAiStatusSummary } from "@/lib/ai/processor";
 import { generateIntelligenceReport } from "@/lib/reports/generator";
 import { AiReportsClient } from "@/components/ai/AiReportsClient";
+import { AiReportsSkeleton } from "@/components/ui/SectionSkeletons";
 
 async function AiReportsLoader() {
   await connection();
@@ -14,7 +15,7 @@ async function AiReportsLoader() {
   const [aiArticles, latestRes, aiStatus, dailyReport, weeklyReport, monthlyReport] =
     await Promise.all([
       getAiAnalyzedArticlesFromDb(16),
-      queryNewsFromDbOrFallback({ limit: 8 }),
+      queryNewsFromDbOrFallback({ limit: 8, allowDemoFallback: false }),
       getAiStatusSummary().catch(() => null),
       generateIntelligenceReport("daily").catch(() => null),
       generateIntelligenceReport("weekly").catch(() => null),
@@ -55,13 +56,7 @@ async function AiReportsLoader() {
 
 export default function AiReportsPage() {
   return (
-    <Suspense
-      fallback={
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-10 text-sm text-[var(--text-secondary)]">
-          Loading NCR AI intelligence reports...
-        </div>
-      }
-    >
+    <Suspense fallback={<AiReportsSkeleton />}>
       <AiReportsLoader />
     </Suspense>
   );

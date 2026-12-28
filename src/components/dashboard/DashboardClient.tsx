@@ -1,31 +1,34 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import {
+  AlertTriangle,
   ArrowRight,
-  Compass,
+  Clock,
+  DatabaseZap,
   Layers,
   MapPin,
   Newspaper,
   Radio,
-  ShieldCheck,
+  RefreshCw,
   Zap,
 } from "lucide-react";
-import { NEWS_ARTICLES } from "@/data/newsData";
 import { usePreferences } from "@/context/PreferencesContext";
-import { filterArticles } from "@/lib/newsHelpers";
+import { filterArticles, formatPublishedDateTime } from "@/lib/newsHelpers";
+import { fetchWithTimeout, isAbortLikeError } from "@/lib/fetchWithTimeout";
 import { NewsCard } from "@/components/news/NewsCard";
 import { GovernmentAnnouncementsPanel } from "@/components/dashboard/GovernmentAnnouncementsPanel";
 import { MarketSnapshotCard } from "@/components/dashboard/MarketSnapshotCard";
 import { PriceTrendCard } from "@/components/dashboard/PriceTrendCard";
 import { AiInsightsCard } from "@/components/dashboard/AiInsightsCard";
 import { RecentCollectionCard } from "@/components/dashboard/RecentCollectionCard";
-import { QuickActionsCard } from "@/components/dashboard/QuickActionsCard";
-import { TelegramWidget } from "@/components/dashboard/TelegramWidget";
+import {
+  ApiErrorBanner,
+  EditorialRowSkeleton,
+} from "@/components/ui/SectionSkeletons";
 import { DashboardMetrics } from "@/lib/news/dashboardStats";
-import { TelegramStatusSummary } from "@/types/collector";
 import {
   INTELLIGENCE_CATEGORIES,
   IntelligenceCategory,
@@ -58,24 +61,11 @@ interface AiCountsSummary {
   model: string;
 }
 
-interface SourceSummaryItem {
-  sourceId: string;
-  name: string;
-  type: string;
-  enabled: boolean;
-  collectionMethod: string;
-  lastHttpStatus: number | null;
-  lastError: string | null;
-  totalCollectedCount: number;
-}
-
 interface DashboardClientProps {
   initialArticles?: NewsArticle[];
   dataSource?: "mongodb" | "demo-fallback";
   metrics: DashboardMetrics;
   aiSummary?: AiCountsSummary | null;
-  telegramSummary?: TelegramStatusSummary | null;
-  sourcesSummary?: SourceSummaryItem[];
 }
 
 export function DashboardClient({
@@ -83,32 +73,87 @@ export function DashboardClient({
   dataSource = "demo-fallback",
   metrics,
   aiSummary = null,
-  telegramSummary = null,
-  sourcesSummary = [],
 }: DashboardClientProps) {
-  const { t } = usePreferences();
+  const { preferences, t } = usePreferences();
   const [articles, setArticles] = useState<NewsArticle[]>(
-    dataSource === "mongodb" && initialArticles.length > 0
-      ? initialArticles
-      : NEWS_ARTICLES
+    dataSource === "mongodb" ? initialArticles : []
   );
+  const [liveDbConnected, setLiveDbConnected] = useState<boolean>(
+    metrics.dbConnected
+  );
+  const [liveIsStale24h, setLiveIsStale24h] = useState<boolean>(
+    metrics.isDataStale24h
+  );
+  const [liveLatestPublishedIso, setLiveLatestPublishedIso] = useState<
+    string | null
+  >(metrics.latestPublishedAtIso);
   const [activeTopic, setActiveTopic] = useState<TopicFilter>("All");
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
-  const handleRefresh = async () => {
+  const handleRefresh = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setIsRefreshing(true);
+    setRefreshError(null);
     try {
-      const res = await fetch("/api/news/latest?limit=100", {
+      const res = await fetchWithTimeout("/api/news/latest?limit=150", {
         cache: "no-store",
+        timeoutMs: 12000,
+        signal: controller.signal,
       });
-      if (res.ok) {
-        const data = (await res.json()) as { articles?: NewsArticle[] };
-        if (Array.isArray(data.articles) && data.articles.length > 0) {
-          setArticles(data.articles);
-        }
+      const data = (await res.json()) as {
+        dbConnected?: boolean;
+        isDataStale24h?: boolean;
+        latestPublishedAtIso?: string | null;
+        articles?: NewsArticle[];
+      };
+      if (typeof data.dbConnected === "boolean") {
+        setLiveDbConnected(data.dbConnected);
       }
-    } catch {
-      // Keep current list on transient failure
+      if (typeof data.isDataStale24h === "boolean") {
+        setLiveIsStale24h(data.isDataStale24h);
+      }
+      if ("latestPublishedAtIso" in data) {
+        setLiveLatestPublishedIso(data.latestPublishedAtIso ?? null);
+      }
+      if (data.dbConnected && Array.isArray(data.articles)) {
+        setArticles(data.articles);
+      } else if (data.dbConnected === false) {
+        setArticles([]);
+      }
+    } catch (err) {
+      if (isAbortLikeError(err)) return;
+      setRefreshError(
+        err instanceof Error
+          ? err.message
+          : "Unable to refresh dashboard feed right now."
+      );
+    } finally {
+      if (abortRef.current === controller) {
+        setIsRefreshing(false);
+      }
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    if (dataSource !== "mongodb" || initialArticles.length === 0) {
+      let cancelled = false;
+      Promise.resolve().then(() => {
+        if (!cancelled) void handleRefresh();
+      });
+      return () => {
+        cancelled = true;
+        abortRef.current?.abort();
+      };
+    }
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [dataSource, handleRefresh, initialArticles.length]);
 
   const sortedArticles = useMemo(
     () => filterArticles({ articles }),
@@ -119,7 +164,7 @@ export function DashboardClient({
     () =>
       sortedArticles
         .filter((a) => matchesTopicFilter(a, activeTopic))
-        .slice(0, 6),
+        .slice(0, 8),
     [sortedArticles, activeTopic]
   );
 
@@ -212,6 +257,77 @@ export function DashboardClient({
         </div>
       </section>
 
+      {refreshError && (
+        <ApiErrorBanner
+          title="Refresh failed"
+          message={refreshError}
+          retrying={isRefreshing}
+          onRetry={() => void handleRefresh()}
+        />
+      )}
+
+      {/* Database Error / Empty / Stale News Status Warning (No Demo News Shown) */}
+      {!liveDbConnected ? (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-300 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs sm:text-sm text-rose-900 dark:text-rose-100"
+        >
+          <div className="flex items-start gap-2.5">
+            <DatabaseZap className="w-4 h-4 text-rose-600 dark:text-rose-300 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-bold">Database Connection Unavailable:</span>{" "}
+              Unable to reach MongoDB Atlas to load live NCR real estate news. Demo articles are intentionally disabled. Check database network access and refresh.
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={isRefreshing}
+            onClick={() => void handleRefresh()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-xs font-semibold shrink-0 disabled:opacity-60 self-start sm:self-auto"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? "animate-spin" : ""}`} />
+            <span>{isRefreshing ? "Retrying..." : "Retry Connection"}</span>
+          </button>
+        </div>
+      ) : articles.length === 0 ? (
+        <div
+          role="status"
+          className="rounded-xl border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/35 px-4 py-3 flex items-start gap-2.5 text-xs sm:text-sm text-amber-900 dark:text-amber-100"
+        >
+          <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-300 shrink-0 mt-0.5" />
+          <div>
+            <span className="font-bold">No Live Articles Available Yet:</span>{" "}
+            MongoDB is connected, but no NCR real estate articles are currently stored in the archive. Wait for the hourly scheduler or trigger collection.
+          </div>
+        </div>
+      ) : liveIsStale24h ? (
+        <div
+          role="status"
+          className="rounded-xl border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/35 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs sm:text-sm text-amber-900 dark:text-amber-100"
+        >
+          <div className="flex items-start gap-2.5">
+            <Clock className="w-4 h-4 text-amber-600 dark:text-amber-300 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-bold">Stale News Warning:</span>{" "}
+              Showing the latest stored articles from MongoDB (latest published:{" "}
+              <strong>
+                {liveLatestPublishedIso
+                  ? formatPublishedDateTime(liveLatestPublishedIso, preferences.language)
+                  : "Unknown time"}
+              </strong>
+              ). No new NCR real estate articles have been collected within the last 24 hours (IST).
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleRefresh}
+            className="px-3 py-1.5 rounded-lg border border-amber-400/60 bg-amber-100 dark:bg-amber-900/40 text-amber-950 dark:text-amber-100 text-xs font-semibold shrink-0 self-start sm:self-auto"
+          >
+            Refresh Feed
+          </button>
+        </div>
+      ) : null}
+
       {/* Four Real-Data Statistics Cards */}
       <section
         aria-label="Real-time NCR Database Statistics"
@@ -240,58 +356,10 @@ export function DashboardClient({
         })}
       </section>
 
-      {/* 10 Intelligence Categories Strip */}
-      <section
-        aria-label="10 NCR Real Estate Intelligence Categories"
-        className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-xs"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-          <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#003B3B] dark:text-[#F4D58D]">
-            <Compass className="w-4 h-4 text-[#E5AD45]" />
-            <span>10 Intelligence Categories</span>
-          </div>
-          <div className="flex items-center gap-4">
-            <Link
-              href="/intelligence"
-              className="text-xs font-bold text-[#003B3B] dark:text-[#E5AD45] hover:underline"
-            >
-              Open Intelligence Hub (7 Trackers) →
-            </Link>
-            <Link
-              href="/categories"
-              className="text-xs font-semibold text-[var(--text-secondary)] hover:underline"
-            >
-              Explore Full Matrix →
-            </Link>
-          </div>
-        </div>
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2">
-          {INTELLIGENCE_CATEGORIES.map((intel) => {
-            const count = sortedArticles.filter(
-              (a) => a.intelligenceCategory === intel
-            ).length;
-            return (
-              <Link
-                key={intel}
-                href={`/categories?intel=${encodeURIComponent(intel)}`}
-                className="flex items-center justify-between gap-1.5 px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-page)]/60 hover:border-[#E5AD45] transition-colors text-xs"
-              >
-                <span className="font-semibold text-[var(--text-primary)] truncate">
-                  {t.intelligenceCategories[intel]}
-                </span>
-                <span className="px-1.5 py-0.5 rounded-full bg-[#003B3B]/10 dark:bg-[#E5AD45]/20 text-[10px] font-bold text-[#003B3B] dark:text-[#F4D58D] shrink-0">
-                  {count}
-                </span>
-              </Link>
-            );
-          })}
-        </div>
-      </section>
-
-      {/* Main 3-Column Bento Intelligence Grid */}
+      {/* Main 2-Column Editorial Dashboard Grid */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
         {/* Left Main Feed: Latest Real Estate News */}
-        <div className="xl:col-span-6 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5 shadow-xs space-y-4">
+        <div className="xl:col-span-8 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5 shadow-xs space-y-4">
           <div className="flex flex-col gap-3 border-b border-[var(--border-subtle)] pb-3.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -300,8 +368,20 @@ export function DashboardClient({
                   Latest Real Estate News
                 </h2>
               </div>
-              <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[var(--bg-page)] border border-[var(--border-subtle)] text-[var(--text-secondary)]">
-                {dataSource === "mongodb" ? "Live Wire" : "Demo Preview"}
+              <span
+                className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border ${
+                  !liveDbConnected
+                    ? "bg-rose-50 text-rose-800 border-rose-200 dark:bg-rose-950/40 dark:text-rose-200 dark:border-rose-800/60"
+                    : liveIsStale24h
+                    ? "bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-800/60"
+                    : "bg-emerald-50 text-emerald-800 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-200 dark:border-emerald-800/60"
+                }`}
+              >
+                {!liveDbConnected
+                  ? "DB Offline"
+                  : liveIsStale24h
+                  ? "Latest Archive (>24h)"
+                  : "Live Wire (24h Fresh)"}
               </span>
             </div>
 
@@ -327,7 +407,13 @@ export function DashboardClient({
             </div>
           </div>
 
-          {filteredNews.length === 0 ? (
+          {isRefreshing && filteredNews.length === 0 ? (
+            <div className="space-y-3" aria-busy="true" aria-label="Loading dashboard stories">
+              {Array.from({ length: 4 }).map((_, idx) => (
+                <EditorialRowSkeleton key={idx} />
+              ))}
+            </div>
+          ) : filteredNews.length === 0 ? (
             <div className="rounded-xl border border-dashed border-[var(--border-subtle)] p-8 text-center text-sm text-[var(--text-secondary)]">
               No collected stories match the &ldquo;{activeTopic}&rdquo; filter
               yet.
@@ -344,125 +430,41 @@ export function DashboardClient({
             </div>
           )}
 
-          <div className="pt-2 border-t border-[var(--border-subtle)] flex items-center justify-between">
+          <div className="pt-2 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs text-[var(--text-muted)]">
               Showing {filteredNews.length} of {sortedArticles.length} stories
             </span>
-            <Link
-              href="/latest"
-              className="inline-flex items-center gap-1 text-xs font-bold text-[#003B3B] dark:text-[#E5AD45] hover:underline"
-            >
-              <span>View Full News Wire</span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </Link>
+            <div className="flex items-center gap-4">
+              <Link
+                href="/categories"
+                className="text-xs font-semibold text-[var(--text-secondary)] hover:text-[#E5AD45]"
+              >
+                Browse Categories →
+              </Link>
+              <Link
+                href="/latest"
+                className="inline-flex items-center gap-1 text-xs font-bold text-[#003B3B] dark:text-[#E5AD45] hover:underline"
+              >
+                <span>View Full News Wire</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </Link>
+            </div>
           </div>
         </div>
 
-        {/* Center Column: NCR Market Snapshot + Price Trend */}
-        <div className="xl:col-span-3 space-y-5">
-          <MarketSnapshotCard snapshot={metrics.marketSnapshot} />
-          <PriceTrendCard data={metrics.priceTrend} />
-        </div>
-
-        {/* Right Column: AI Insights + Recent Collection + Quick Actions + Telegram */}
-        <div className="xl:col-span-3 space-y-5">
+        {/* Right Sidebar Column: Market Insights, AI Briefings & Data Status */}
+        <div className="xl:col-span-4 space-y-5">
           <AiInsightsCard aiArticles={sortedArticles} aiCounts={aiSummary} />
-          <RecentCollectionCard
-            recentCollection={metrics.recentCollection}
-            telegramSummary={telegramSummary}
-          />
-          <QuickActionsCard onRefreshDashboard={handleRefresh} />
-          <TelegramWidget telegramSummary={telegramSummary} />
+          <MarketSnapshotCard snapshot={metrics.marketSnapshot} />
+          {metrics.priceTrend.length >= 2 && (
+            <PriceTrendCard data={metrics.priceTrend} />
+          )}
+          <RecentCollectionCard recentCollection={metrics.recentCollection} />
         </div>
       </div>
-      {/* Dedicated Government & Regulatory Announcements + Location Coverage & Source Health */}
+
+      {/* Government & Regulatory Announcements */}
       <GovernmentAnnouncementsPanel articles={sortedArticles} limit={4} compact />
-
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* Location-wise Breakdown */}
-        <section className="lg:col-span-7 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <MapPin className="w-4 h-4 text-[#E5AD45]" />
-              <h2 className="text-base font-bold text-[var(--text-primary)]">
-                Important News by NCR Location
-              </h2>
-            </div>
-            <span className="text-xs text-[var(--text-muted)]">
-              Multi-location tracking
-            </span>
-          </div>
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
-            {NCR_LOCATIONS.map((loc) => {
-              const count = sortedArticles.filter(
-                (a) => a.location === loc || a.matchedLocations?.includes(loc)
-              ).length;
-              return (
-                <Link
-                  key={loc}
-                  href={`/categories?location=${encodeURIComponent(loc)}`}
-                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-page)]/50 p-3 hover:border-[#E5AD45] transition-colors"
-                >
-                  <div className="text-xs font-bold text-[var(--text-primary)] truncate">
-                    {t.locations[loc]}
-                  </div>
-                  <div className="text-[11px] text-[var(--text-secondary)] mt-0.5">
-                    {count} {count === 1 ? "report" : "reports"}
-                  </div>
-                </Link>
-              );
-            })}
-          </div>
-        </section>
-
-        {/* Source Registry Health Overview */}
-        <section className="lg:col-span-5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-              <h2 className="text-base font-bold text-[var(--text-primary)]">
-                Source Registry &amp; Access Status
-              </h2>
-            </div>
-            <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
-              {sourcesSummary.filter((s) => s.enabled).length} Active •{" "}
-              {sourcesSummary.filter((s) => !s.enabled).length} Restricted
-            </span>
-          </div>
-          {sourcesSummary.length === 0 ? (
-            <p className="text-xs text-[var(--text-secondary)]">
-              Trigger collection to synchronize active RSS feeds and official
-              authority portals.
-            </p>
-          ) : (
-            <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
-              {sourcesSummary.slice(0, 12).map((src) => (
-                <div
-                  key={src.sourceId}
-                  className="flex items-center justify-between gap-2 text-xs px-2.5 py-1.5 rounded-lg bg-[var(--bg-page)]/50 border border-[var(--border-subtle)]/70"
-                >
-                  <span className="font-medium text-[var(--text-primary)] truncate">
-                    {src.name}
-                  </span>
-                  <span
-                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
-                      src.enabled
-                        ? "bg-emerald-50 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200"
-                        : "bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-200"
-                    }`}
-                  >
-                    {src.enabled
-                      ? src.lastHttpStatus
-                        ? `HTTP ${src.lastHttpStatus}`
-                        : src.collectionMethod
-                      : "Unavailable"}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-      </div>
     </div>
   );
 }

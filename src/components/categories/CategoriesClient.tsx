@@ -1,14 +1,18 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { Database, Layers, RotateCcw } from "lucide-react";
-import { NEWS_ARTICLES } from "@/data/newsData";
 import { usePreferences } from "@/context/PreferencesContext";
 import { filterArticles } from "@/lib/newsHelpers";
+import { fetchWithTimeout, isAbortLikeError } from "@/lib/fetchWithTimeout";
 import { NewsCard } from "@/components/news/NewsCard";
 import { LocationFilters } from "@/components/filters/LocationFilters";
 import { SearchBar } from "@/components/filters/SearchBar";
+import {
+  ApiErrorBanner,
+  VerticalNewsCardSkeleton,
+} from "@/components/ui/SectionSkeletons";
 import {
   INTELLIGENCE_CATEGORIES,
   IntelligenceCategory,
@@ -25,12 +29,20 @@ function CategoriesInner({
   initialLocation,
   articles,
   dataSource,
+  dbConnected,
+  isRefreshing,
+  fetchError,
+  onRetry,
 }: {
   initialCategory: NewsCategory | "All";
   initialIntelCategory: IntelligenceCategory | "All";
   initialLocation: NcrLocation | "All";
   articles: NewsArticle[];
   dataSource: "mongodb" | "demo-fallback";
+  dbConnected: boolean;
+  isRefreshing: boolean;
+  fetchError: string | null;
+  onRetry: () => void;
 }) {
   const { preferences, t } = usePreferences();
 
@@ -107,7 +119,11 @@ function CategoriesInner({
                 >
                   <Database className="w-3 h-3" />
                   <span>
-                    {dataSource === "mongodb" ? "Live Desk" : "Demo Preview"}
+                    {!dbConnected
+                      ? "Database Offline"
+                      : dataSource === "mongodb"
+                      ? "Live Desk"
+                      : "No Articles Stored"}
                   </span>
                 </span>
               </div>
@@ -234,9 +250,64 @@ function CategoriesInner({
         )}
       </div>
 
-      {filtered.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] p-12 text-center text-sm text-[var(--text-secondary)]">
-          {t.labels.noResults}
+      {(!dbConnected || fetchError) && (
+        <ApiErrorBanner
+          title={dbConnected ? "Categories load failed" : "Database connection unavailable"}
+          message={
+            fetchError ??
+            "Unable to load category reports from MongoDB right now. Check connectivity and retry."
+          }
+          retrying={isRefreshing}
+          onRetry={onRetry}
+        />
+      )}
+
+      {isRefreshing && filtered.length === 0 ? (
+        <div
+          aria-busy="true"
+          aria-label="Loading category reports"
+          className={`grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 ${
+            isCompact ? "gap-4" : "gap-6"
+          }`}
+        >
+          {Array.from({ length: 6 }).map((_, idx) => (
+            <VerticalNewsCardSkeleton key={idx} />
+          ))}
+        </div>
+      ) : filtered.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] p-12 text-center space-y-3">
+          <p className="text-sm text-[var(--text-secondary)]">
+            {articles.length === 0
+              ? "No category articles loaded yet."
+              : t.labels.noResults}
+          </p>
+          <div className="flex flex-wrap justify-center gap-2">
+            {(selectedCategory !== "All" ||
+              selectedIntelCategory !== "All" ||
+              selectedLocation !== "All" ||
+              query) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedCategory("All");
+                  setSelectedIntelCategory("All");
+                  setSelectedLocation("All");
+                  setQuery("");
+                }}
+                className="px-4 py-2 rounded-lg bg-[var(--accent-primary)] text-white text-xs font-semibold"
+              >
+                {t.actions.resetFilters}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onRetry}
+              disabled={isRefreshing}
+              className="px-4 py-2 rounded-lg border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-alt)] disabled:opacity-50"
+            >
+              {isRefreshing ? "Retrying..." : "Retry"}
+            </button>
+          </div>
         </div>
       ) : (
         <div
@@ -254,12 +325,65 @@ function CategoriesInner({
 }
 
 export function CategoriesClient({
-  initialArticles = NEWS_ARTICLES,
+  initialArticles = [],
   initialDataSource = "demo-fallback",
+  initialDbConnected = true,
 }: {
   initialArticles?: NewsArticle[];
   initialDataSource?: "mongodb" | "demo-fallback";
+  initialDbConnected?: boolean;
 }) {
+  const [articles, setArticles] = useState<NewsArticle[]>(initialArticles);
+  const [dataSource, setDataSource] = useState<"mongodb" | "demo-fallback">(initialDataSource);
+  const [dbConnected, setDbConnected] = useState<boolean>(initialDbConnected);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  const refreshCategories = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setIsRefreshing(true);
+    setFetchError(null);
+    try {
+      const res = await fetchWithTimeout("/api/news/latest?limit=200", {
+        cache: "no-store",
+        timeoutMs: 12000,
+        signal: controller.signal,
+      });
+      const json = (await res.json()) as {
+        dbConnected?: boolean;
+        dataSource?: "mongodb" | "demo-fallback";
+        articles?: NewsArticle[];
+      };
+      if (typeof json.dbConnected === "boolean") setDbConnected(json.dbConnected);
+      if (json.dataSource) setDataSource(json.dataSource);
+      if (Array.isArray(json.articles)) setArticles(json.articles);
+      if (json.dbConnected === false) {
+        setFetchError("Unable to connect to MongoDB to load category reports.");
+      }
+    } catch (err) {
+      if (isAbortLikeError(err)) return;
+      setFetchError(
+        err instanceof Error
+          ? err.message
+          : "Unable to load categorized articles right now."
+      );
+    } finally {
+      if (abortRef.current === controller) {
+        setIsRefreshing(false);
+      }
+    }
+  }, []);
+
   const searchParams = useSearchParams();
   const rawCategory = searchParams.get("category");
   const rawIntel = searchParams.get("intel");
@@ -284,12 +408,16 @@ export function CategoriesClient({
 
   return (
     <CategoriesInner
-      key={`${initialCategory}-${initialIntelCategory}-${initialLocation}-${initialDataSource}`}
+      key={`${initialCategory}-${initialIntelCategory}-${initialLocation}-${dataSource}`}
       initialCategory={initialCategory}
       initialIntelCategory={initialIntelCategory}
       initialLocation={initialLocation}
-      articles={initialArticles}
-      dataSource={initialDataSource}
+      articles={articles}
+      dataSource={dataSource}
+      dbConnected={dbConnected}
+      isRefreshing={isRefreshing}
+      fetchError={fetchError}
+      onRetry={() => void refreshCategories()}
     />
   );
 }

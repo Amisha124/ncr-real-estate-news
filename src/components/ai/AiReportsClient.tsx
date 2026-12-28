@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   ArrowUpRight,
@@ -12,10 +12,14 @@ import {
   Sparkles,
   TrendingUp,
 } from "lucide-react";
-import { AI_REPORT_DIGESTS, NEWS_ARTICLES } from "@/data/newsData";
 import { usePreferences } from "@/context/PreferencesContext";
 import { getArticleText, getImpactBadgeClasses, formatPublishedDateTime } from "@/lib/newsHelpers";
+import { fetchWithTimeout, isAbortLikeError } from "@/lib/fetchWithTimeout";
 import { LanguageSelector } from "@/components/settings/LanguageSelector";
+import {
+  ApiErrorBanner,
+  VerticalNewsCardSkeleton,
+} from "@/components/ui/SectionSkeletons";
 import { IntelligenceReportDocument, ReportPeriodType } from "@/types/collector";
 import { NewsArticle } from "@/types/news";
 
@@ -40,24 +44,94 @@ interface AiReportsClientProps {
 }
 
 export function AiReportsClient({
-  aiArticles,
+  aiArticles: initialAiArticles,
   hasGeminiCompleted,
   initialReports = {},
   aiSummary,
 }: AiReportsClientProps) {
   const { preferences, t } = usePreferences();
   const [selectedPeriod, setSelectedPeriod] = useState<ReportPeriodType>("daily");
+  const [reports, setReports] = useState(initialReports);
+  const [aiArticles, setAiArticles] = useState(initialAiArticles);
+  const [isLoadingReport, setIsLoadingReport] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  const refreshPeriodReport = useCallback(async (period: ReportPeriodType) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setIsLoadingReport(true);
+    setFetchError(null);
+    try {
+      const [repRes, artRes] = await Promise.all([
+        fetchWithTimeout(`/api/reports?period=${period}`, {
+          cache: "no-store",
+          timeoutMs: 12000,
+          signal: controller.signal,
+        }),
+        fetchWithTimeout("/api/news/latest?limit=16", {
+          cache: "no-store",
+          timeoutMs: 12000,
+          signal: controller.signal,
+        }),
+      ]);
+      const repJson = (await repRes.json()) as {
+        report?: IntelligenceReportDocument | null;
+      };
+      const artJson = (await artRes.json()) as {
+        articles?: NewsArticle[];
+        dbConnected?: boolean;
+      };
+      if (repJson?.report) {
+        setReports((prev) => ({ ...prev, [period]: repJson.report }));
+      }
+      if (artJson?.dbConnected && Array.isArray(artJson.articles)) {
+        setAiArticles(artJson.articles);
+      }
+    } catch (err) {
+      if (isAbortLikeError(err)) return;
+      setFetchError(
+        err instanceof Error
+          ? err.message
+          : "Unable to load AI intelligence briefing right now."
+      );
+    } finally {
+      if (abortRef.current === controller) {
+        setIsLoadingReport(false);
+      }
+    }
+  }, []);
+
   const isHindi = preferences.language === "hi";
-  const activeReport = initialReports[selectedPeriod] ?? null;
+  const activeReport = reports[selectedPeriod] ?? null;
 
   const hasDbArticles = aiArticles.length > 0;
   const isGeminiMode = hasGeminiCompleted ?? hasDbArticles;
-  const displayArticles = hasDbArticles
-    ? aiArticles
-    : [...NEWS_ARTICLES].sort((a, b) => b.impactScore - a.impactScore).slice(0, 6);
+  const displayArticles = aiArticles;
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-8">
+      {/* Unified Market Insights Switcher */}
+      <div className="flex flex-wrap items-center gap-2">
+        <Link
+          href="/intelligence"
+          className="px-4 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[#E5AD45] transition-colors"
+        >
+          Market Trackers (Projects, Builders, Land &amp; Infra)
+        </Link>
+        <span className="px-4 py-2 rounded-xl bg-[#003B3B] text-[#F4D58D] text-xs font-bold">
+          AI Briefings &amp; Corridor Reports
+        </span>
+      </div>
+
       {/* Banner */}
       <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 sm:p-7 space-y-5">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -66,19 +140,19 @@ export function AiReportsClient({
               <BrainCircuit className="w-3.5 h-3.5" />
               <span>
                 {isGeminiMode
-                  ? `Live Gemini AI Intelligence (${aiSummary?.model ?? "gemini-3.5-flash-lite"})`
+                  ? `Live AI Intelligence (${aiSummary?.model ?? "Gemini + Groq Fallback"})`
                   : hasDbArticles
                   ? "Live NCR Intelligence Desk (AI Processing Ready)"
-                  : "Gemini AI Engine Ready • Sample Corridor Briefs"}
+                  : "NCR AI Intelligence Engine (Awaiting Database Articles)"}
               </span>
             </div>
             <h1 className="text-2xl sm:text-3xl font-bold text-[var(--text-primary)]">
-              {t.nav.aiReports} — Delhi NCR Intelligence Desk
+              Market Insights — AI Briefings &amp; Reports
             </h1>
             <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
               Structured English and Hindi summaries, NCR micro-market impact
               scoring, short-term vs. long-term outlooks, and verified source
-              facts powered by Google Gemini.
+              facts generated from MongoDB articles.
             </p>
           </div>
 
@@ -169,7 +243,12 @@ export function AiReportsClient({
               <button
                 key={period}
                 type="button"
-                onClick={() => setSelectedPeriod(period)}
+                onClick={() => {
+                  setSelectedPeriod(period);
+                  if (!reports[period]) {
+                    void refreshPeriodReport(period);
+                  }
+                }}
                 className={`px-3.5 py-1.5 rounded-lg text-xs font-bold capitalize border transition-colors ${
                   selectedPeriod === period
                     ? "bg-[#003B3B] text-[#F4D58D] border-[#003B3B]"
@@ -182,11 +261,35 @@ export function AiReportsClient({
           </div>
         </div>
 
-        {!activeReport ? (
-          <p className="text-xs text-[var(--text-secondary)]">
-            No report available yet. Collect articles to generate Daily, Weekly,
-            and Monthly briefings.
-          </p>
+        {fetchError && (
+          <ApiErrorBanner
+            title="Briefing load failed"
+            message={fetchError}
+            retrying={isLoadingReport}
+            onRetry={() => void refreshPeriodReport(selectedPeriod)}
+          />
+        )}
+
+        {isLoadingReport ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4" aria-busy="true" aria-label="Loading briefing">
+            <VerticalNewsCardSkeleton />
+            <VerticalNewsCardSkeleton />
+            <VerticalNewsCardSkeleton />
+          </div>
+        ) : !activeReport ? (
+          <div className="rounded-xl border border-dashed border-[var(--border-subtle)] p-6 text-center space-y-3">
+            <p className="text-xs text-[var(--text-secondary)]">
+              No report available yet. Collect articles or retry generating this{" "}
+              {selectedPeriod} briefing.
+            </p>
+            <button
+              type="button"
+              onClick={() => void refreshPeriodReport(selectedPeriod)}
+              className="px-3.5 py-2 rounded-lg bg-[#003B3B] text-[#F4D58D] text-xs font-semibold"
+            >
+              Retry Briefing
+            </button>
+          </div>
         ) : (
           <div className="space-y-5">
             <p className="text-sm text-[var(--text-primary)] leading-relaxed bg-[var(--bg-page)]/60 rounded-xl p-4 border border-[var(--border-subtle)]">
@@ -299,10 +402,10 @@ export function AiReportsClient({
             <Sparkles className="w-4 h-4 text-[var(--accent-primary)]" />
             <h2 className="text-lg font-bold text-[var(--text-primary)]">
               {isGeminiMode
-                ? "Gemini-Analyzed NCR Intelligence Reports"
+                ? "AI-Analyzed NCR Intelligence Reports"
                 : hasDbArticles
                 ? "Latest Verified NCR Dispatches (Awaiting AI Analysis)"
-                : "Highest AI Impact Score Stories (Demo Fallback)"}
+                : "No AI Intelligence Reports Available Yet"}
             </h2>
           </div>
           <span className="text-xs text-[var(--text-secondary)]">
@@ -310,6 +413,27 @@ export function AiReportsClient({
           </span>
         </div>
 
+        {isLoadingReport && displayArticles.length === 0 ? (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5" aria-busy="true">
+            {Array.from({ length: 4 }).map((_, idx) => (
+              <VerticalNewsCardSkeleton key={idx} />
+            ))}
+          </div>
+        ) : displayArticles.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[var(--border-subtle)] p-8 text-center space-y-3">
+            <p className="text-sm text-[var(--text-secondary)]">
+              No analyzed MongoDB articles are available yet. Run news collection and AI processing to view structured English and Hindi briefings here.
+            </p>
+            <button
+              type="button"
+              disabled={isLoadingReport}
+              onClick={() => void refreshPeriodReport(selectedPeriod)}
+              className="px-4 py-2 rounded-lg bg-[#003B3B] text-[#F4D58D] text-xs font-semibold disabled:opacity-50"
+            >
+              {isLoadingReport ? "Retrying..." : "Retry"}
+            </button>
+          </div>
+        ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           {displayArticles.map((article) => {
             const text = getArticleText(article, preferences.language);
@@ -404,6 +528,7 @@ export function AiReportsClient({
             );
           })}
         </div>
+        )}
 
         <div className="pt-2 border-t border-[var(--border-subtle)] flex items-center gap-2 text-xs text-[var(--text-muted)]">
           <ShieldAlert className="w-4 h-4 shrink-0" />
@@ -412,72 +537,6 @@ export function AiReportsClient({
             market interpretation and do not constitute investment advice.
           </span>
         </div>
-      </section>
-
-      {/* Corridor Digests */}
-      <section className="grid grid-cols-1 md:grid-cols-2 gap-6">
-        {AI_REPORT_DIGESTS.map((digest) => (
-          <div
-            key={digest.id}
-            className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 sm:p-6 flex flex-col justify-between space-y-4"
-          >
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[var(--accent-soft)] text-[var(--accent-primary)] text-xs font-semibold">
-                  <MapPin className="w-3.5 h-3.5" />
-                  {t.locations[digest.location]}
-                </span>
-                <span className="px-2.5 py-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-alt)] text-[11px] font-semibold text-[var(--text-primary)]">
-                  Impact: {digest.impactRating}
-                </span>
-              </div>
-
-              <h2 className="text-lg font-bold text-[var(--text-primary)]">
-                {digest.title}
-              </h2>
-              <div className="text-xs font-medium text-[var(--accent-primary)]">
-                {digest.corridor}
-              </div>
-
-              <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
-                {digest.summary}
-              </p>
-
-              <div className="pt-2 space-y-2">
-                <div className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
-                  Key Corridor Signals
-                </div>
-                <ul className="space-y-1.5">
-                  {digest.keySignals.map((signal, i) => (
-                    <li
-                      key={i}
-                      className="flex items-start gap-2 text-xs text-[var(--text-secondary)] leading-relaxed"
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5 text-[var(--accent-primary)] mt-0.5 shrink-0" />
-                      <span>{signal}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            </div>
-
-            <div className="pt-4 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
-              <span>
-                Horizon:{" "}
-                <strong className="text-[var(--text-primary)]">
-                  {digest.horizon}
-                </strong>
-              </span>
-              <Link
-                href={`/categories?location=${encodeURIComponent(digest.location)}`}
-                className="inline-flex items-center gap-1 font-semibold text-[var(--accent-primary)] hover:underline"
-              >
-                <span>View {t.locations[digest.location]} Stories</span>
-                <ArrowUpRight className="w-3.5 h-3.5" />
-              </Link>
-            </div>
-          </div>
-        ))}
       </section>
     </div>
   );

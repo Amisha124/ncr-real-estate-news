@@ -37,6 +37,7 @@ export interface QueryNewsOptions {
   collectionOrigin?: CollectionOrigin | "All";
   ids?: string[];
   limit?: number;
+  allowDemoFallback?: boolean;
 }
 
 export interface ArchivePaginationResult {
@@ -244,13 +245,33 @@ function buildNewsMongoFilter(options: QueryNewsOptions): Record<string, unknown
   return conditions.length > 0 ? { $and: conditions } : {};
 }
 
+export function computeFeedFreshness(
+  articles: NewsArticle[],
+  dbConnected: boolean
+): {
+  latestPublishedAtIso: string | null;
+  isDataStale24h: boolean;
+} {
+  const newestWithDate = articles.find((a) => Boolean(a.publishedAt));
+  const latestPublishedAtIso = newestWithDate?.publishedAt ?? null;
+  const isDataStale24h =
+    dbConnected &&
+    articles.length > 0 &&
+    (!latestPublishedAtIso ||
+      Date.now() - Date.parse(latestPublishedAtIso) > 24 * 60 * 60 * 1000);
+  return { latestPublishedAtIso, isDataStale24h };
+}
+
 export async function queryNewsFromDbOrFallback(
   options: QueryNewsOptions = {}
 ): Promise<{
   articles: NewsArticle[];
   dataSource: "mongodb" | "demo-fallback";
   totalInDb: number;
+  dbConnected: boolean;
 }> {
+  const allowDemo = options.allowDemoFallback !== false;
+
   try {
     const db = await getDatabase();
     await ensureNewsIndexes(db);
@@ -258,11 +279,20 @@ export async function queryNewsFromDbOrFallback(
 
     const totalInDb = await col.countDocuments({ isNcrRelevant: { $ne: false } });
     if (totalInDb === 0) {
+      if (!allowDemo) {
+        return {
+          articles: [],
+          dataSource: "demo-fallback",
+          totalInDb: 0,
+          dbConnected: true,
+        };
+      }
       const demo = filterArticles(options);
       return {
         articles: options.limit ? demo.slice(0, options.limit) : demo,
         dataSource: "demo-fallback",
         totalInDb: 0,
+        dbConnected: true,
       };
     }
 
@@ -278,13 +308,23 @@ export async function queryNewsFromDbOrFallback(
       articles: docs.map(mapCollectedDocToNewsArticle),
       dataSource: "mongodb",
       totalInDb,
+      dbConnected: true,
     };
   } catch {
+    if (!allowDemo) {
+      return {
+        articles: [],
+        dataSource: "demo-fallback",
+        totalInDb: 0,
+        dbConnected: false,
+      };
+    }
     const demo = filterArticles(options);
     return {
       articles: options.limit ? demo.slice(0, options.limit) : demo,
       dataSource: "demo-fallback",
       totalInDb: 0,
+      dbConnected: false,
     };
   }
 }
@@ -292,6 +332,7 @@ export async function queryNewsFromDbOrFallback(
 export async function queryArchiveArticles(
   options: QueryNewsOptions & { page?: number; pageSize?: number } = {}
 ): Promise<ArchivePaginationResult> {
+  const allowDemo = options.allowDemoFallback !== false;
   const pageSize =
     options.pageSize && options.pageSize > 0
       ? Math.min(Math.floor(options.pageSize), 50)
@@ -306,6 +347,17 @@ export async function queryArchiveArticles(
     const totalInDb = await col.countDocuments({ isNcrRelevant: { $ne: false } });
 
     if (totalInDb === 0) {
+      if (!allowDemo) {
+        return {
+          articles: [],
+          dataSource: "demo-fallback",
+          totalInDb: 0,
+          totalMatching: 0,
+          page: 1,
+          pageSize,
+          totalPages: 1,
+        };
+      }
       const demoAll = filterArticles(options);
       const totalMatching = demoAll.length;
       const totalPages = Math.max(1, Math.ceil(totalMatching / pageSize));
@@ -345,6 +397,17 @@ export async function queryArchiveArticles(
       totalPages,
     };
   } catch {
+    if (!allowDemo) {
+      return {
+        articles: [],
+        dataSource: "demo-fallback",
+        totalInDb: 0,
+        totalMatching: 0,
+        page: 1,
+        pageSize,
+        totalPages: 1,
+      };
+    }
     const demoAll = filterArticles(options);
     const totalMatching = demoAll.length;
     const totalPages = Math.max(1, Math.ceil(totalMatching / pageSize));
@@ -367,6 +430,7 @@ export async function getArchiveCalendarCoverage(
     month?: string; // YYYY-MM
   } = {}
 ): Promise<ArchiveCoverageResult> {
+  const allowDemo = options.allowDemoFallback !== false;
   try {
     const db = await getDatabase();
     await ensureNewsIndexes(db);
@@ -377,6 +441,18 @@ export async function getArchiveCalendarCoverage(
 
     const totalInDb = await col.countDocuments({ isNcrRelevant: { $ne: false } });
     if (totalInDb === 0) {
+      if (!allowDemo) {
+        return {
+          dataSource: "demo-fallback",
+          totalInDb: 0,
+          liveCount: 0,
+          historicalCount: 0,
+          earliestDateKey: null,
+          latestDateKey: null,
+          countsByDate: {},
+          recentBackfills: [],
+        };
+      }
       const countsByDate: Record<string, number> = {};
       const demo = filterArticles(options);
       for (const item of demo) {

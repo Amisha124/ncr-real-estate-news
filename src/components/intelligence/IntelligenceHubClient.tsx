@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
@@ -18,6 +18,11 @@ import {
   Route,
   TrendingUp,
 } from "lucide-react";
+import { fetchWithTimeout, isAbortLikeError } from "@/lib/fetchWithTimeout";
+import {
+  ApiErrorBanner,
+  ProjectCardSkeleton,
+} from "@/components/ui/SectionSkeletons";
 import {
   AuthorityIntelDocument,
   BuilderIntelDocument,
@@ -115,20 +120,78 @@ function VerificationBadge({ label }: { label: MasterVerificationLabel }) {
 }
 
 export function IntelligenceHubClient({
-  connected,
-  projects,
-  builders,
-  authorities,
-  landDevelopments,
-  infrastructure,
-  marketIntelligence,
-  events,
-  recentArticles = [],
-  coverage,
+  connected: initialConnected,
+  projects: initialProjects,
+  builders: initialBuilders,
+  authorities: initialAuthorities,
+  landDevelopments: initialLandDevelopments,
+  infrastructure: initialInfrastructure,
+  marketIntelligence: initialMarketIntelligence,
+  events: initialEvents,
+  recentArticles: initialRecentArticles = [],
+  coverage: initialCoverage,
   evidenceAudit,
   builderAudit,
   checkpoints = [],
 }: IntelligenceHubClientProps) {
+  const [connected, setConnected] = useState(initialConnected);
+  const [projects, setProjects] = useState(initialProjects);
+  const [builders, setBuilders] = useState(initialBuilders);
+  const [authorities, setAuthorities] = useState(initialAuthorities);
+  const [landDevelopments, setLandDevelopments] = useState(initialLandDevelopments);
+  const [infrastructure, setInfrastructure] = useState(initialInfrastructure);
+  const [marketIntelligence, setMarketIntelligence] = useState(initialMarketIntelligence);
+  const [events, setEvents] = useState(initialEvents);
+  const [recentArticles, setRecentArticles] = useState(initialRecentArticles);
+  const [coverage, setCoverage] = useState(initialCoverage);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  const refreshHub = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setIsRefreshing(true);
+    setRefreshError(null);
+    try {
+      const res = await fetchWithTimeout("/api/intelligence", {
+        cache: "no-store",
+        timeoutMs: 12000,
+        signal: controller.signal,
+      });
+      const json = (await res.json()) as IntelligenceHubClientProps;
+      setConnected(Boolean(json.connected));
+      if (Array.isArray(json.projects)) setProjects(json.projects);
+      if (Array.isArray(json.builders)) setBuilders(json.builders);
+      if (Array.isArray(json.authorities)) setAuthorities(json.authorities);
+      if (Array.isArray(json.landDevelopments)) setLandDevelopments(json.landDevelopments);
+      if (Array.isArray(json.infrastructure)) setInfrastructure(json.infrastructure);
+      if (Array.isArray(json.marketIntelligence)) setMarketIntelligence(json.marketIntelligence);
+      if (Array.isArray(json.events)) setEvents(json.events);
+      if (Array.isArray(json.recentArticles)) setRecentArticles(json.recentArticles);
+      if (json.coverage) setCoverage(json.coverage);
+    } catch (err) {
+      if (isAbortLikeError(err)) return;
+      setRefreshError(
+        err instanceof Error
+          ? err.message
+          : "Unable to load Intelligence Hub records right now."
+      );
+    } finally {
+      if (abortRef.current === controller) {
+        setIsRefreshing(false);
+      }
+    }
+  }, []);
+
   const [activeTab, setActiveTab] = useState<HubTab>("projects");
   const [impactFilter, setImpactFilter] = useState<"All" | NcrClassification>("All");
   const [searchQuery, setSearchQuery] = useState("");
@@ -364,6 +427,19 @@ export function IntelligenceHubClient({
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6">
+      {/* Unified Market Insights Switcher */}
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="px-4 py-2 rounded-xl bg-[#003B3B] text-[#F4D58D] text-xs font-bold">
+          Market Trackers (Projects, Builders, Land &amp; Infra)
+        </span>
+        <Link
+          href="/ai-reports"
+          className="px-4 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[#E5AD45] transition-colors"
+        >
+          AI Briefings &amp; Reports
+        </Link>
+      </div>
+
       {/* Header Banner */}
       <div className="rounded-2xl border border-[#E5AD45]/35 bg-gradient-to-r from-[#003B3B] to-[#002828] text-[#FFFDF7] p-5 sm:p-7 space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -373,7 +449,7 @@ export function IntelligenceHubClient({
               <span>Project Master &amp; Builder Master Registry • Delhi NCR</span>
             </div>
             <h1 className="text-2xl sm:text-3xl font-bold tracking-tight">
-              NCR Realty Intelligence Hub
+              NCR Market Insights &amp; Intelligence Hub
             </h1>
             <p className="text-xs sm:text-sm text-[#DDE8E6] leading-relaxed">
               Canonical tracking of NCR projects, builders, regulatory authorities, land
@@ -429,10 +505,27 @@ export function IntelligenceHubClient({
         </div>
       </div>
 
-      {!connected && (
-        <div className="rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-950/40 dark:border-amber-700/60 p-4 text-xs text-amber-900 dark:text-amber-200">
-          Database connection is temporarily unavailable. Reconnect database access to
-          view live master records.
+      {(!connected || refreshError) && (
+        <ApiErrorBanner
+          title={connected ? "Intelligence refresh failed" : "Database connection unavailable"}
+          message={
+            refreshError ??
+            "Unable to load live master project and builder records. Check database connectivity and retry."
+          }
+          retrying={isRefreshing}
+          onRetry={() => void refreshHub()}
+        />
+      )}
+
+      {isRefreshing && (
+        <div
+          aria-busy="true"
+          aria-label="Loading Intelligence Hub project cards"
+          className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5"
+        >
+          {Array.from({ length: 6 }).map((_, idx) => (
+            <ProjectCardSkeleton key={idx} />
+          ))}
         </div>
       )}
 

@@ -1,14 +1,18 @@
 "use client";
 
-import { useMemo, useState } from "react";
-import { Database, Flame, Newspaper, RefreshCw, RotateCcw } from "lucide-react";
-import { NEWS_ARTICLES } from "@/data/newsData";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, Clock, Database, DatabaseZap, Flame, Newspaper, RefreshCw, RotateCcw } from "lucide-react";
 import { usePreferences } from "@/context/PreferencesContext";
-import { filterArticles } from "@/lib/newsHelpers";
+import { filterArticles, formatPublishedDateTime } from "@/lib/newsHelpers";
+import { fetchWithTimeout, isAbortLikeError } from "@/lib/fetchWithTimeout";
 import { NewsCard } from "@/components/news/NewsCard";
 import { LocationFilters } from "@/components/filters/LocationFilters";
 import { SearchBar } from "@/components/filters/SearchBar";
 import { Sidebar } from "@/components/layout/Sidebar";
+import {
+  ApiErrorBanner,
+  HorizontalNewsCardSkeleton,
+} from "@/components/ui/SectionSkeletons";
 import {
   NCR_LOCATIONS,
   NEWS_CATEGORIES,
@@ -20,20 +24,32 @@ import {
 interface LatestNewsClientProps {
   initialArticles?: NewsArticle[];
   initialDataSource?: "mongodb" | "demo-fallback";
+  initialDbConnected?: boolean;
+  initialIsStale24h?: boolean;
+  initialLatestPublishedAtIso?: string | null;
   initialQuery?: string;
 }
 
 export function LatestNewsClient({
-  initialArticles = NEWS_ARTICLES,
+  initialArticles = [],
   initialDataSource = "demo-fallback",
+  initialDbConnected = true,
+  initialIsStale24h = false,
+  initialLatestPublishedAtIso = null,
   initialQuery = "",
 }: LatestNewsClientProps) {
-  const { t } = usePreferences();
-  const [articles, setArticles] = useState<NewsArticle[]>(initialArticles);
-  const [dataSource, setDataSource] = useState<"mongodb" | "demo-fallback">(
-    initialDataSource
+  const { preferences, t } = usePreferences();
+  const [articles, setArticles] = useState<NewsArticle[]>(
+    initialDataSource === "mongodb" ? initialArticles : []
   );
+  const [dbConnected, setDbConnected] = useState<boolean>(initialDbConnected);
+  const [isStale24h, setIsStale24h] = useState<boolean>(initialIsStale24h);
+  const [latestPublishedAtIso, setLatestPublishedAtIso] = useState<
+    string | null
+  >(initialLatestPublishedAtIso);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   const [selectedLocation, setSelectedLocation] = useState<NcrLocation | "All">(
     "All"
@@ -44,28 +60,80 @@ export function LatestNewsClient({
   const [onlyHighImpact, setOnlyHighImpact] = useState(false);
   const [query, setQuery] = useState(initialQuery);
 
-  const refreshFeed = async () => {
-    setIsRefreshing(true);
-    try {
-      const res = await fetch("/api/news/latest?limit=150", {
-        cache: "no-store",
-      });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          articles?: NewsArticle[];
-          dataSource?: "mongodb" | "demo-fallback";
-        };
-        if (Array.isArray(data.articles) && data.articles.length > 0) {
-          setArticles(data.articles);
-          setDataSource(data.dataSource ?? "mongodb");
-        }
+  const applyLatestPayload = useCallback(
+    (data: {
+      dbConnected?: boolean;
+      isDataStale24h?: boolean;
+      latestPublishedAtIso?: string | null;
+      articles?: NewsArticle[];
+    }) => {
+      if (typeof data.dbConnected === "boolean") {
+        setDbConnected(data.dbConnected);
       }
-    } catch {
-      // Preserve current articles on transient network failure
+      if (typeof data.isDataStale24h === "boolean") {
+        setIsStale24h(data.isDataStale24h);
+      }
+      if ("latestPublishedAtIso" in data) {
+        setLatestPublishedAtIso(data.latestPublishedAtIso ?? null);
+      }
+      if (data.dbConnected && Array.isArray(data.articles)) {
+        setArticles(data.articles);
+      } else if (data.dbConnected === false) {
+        setArticles([]);
+      }
+    },
+    []
+  );
+
+  const refreshFeed = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setIsRefreshing(true);
+    setFetchError(null);
+    try {
+      const res = await fetchWithTimeout("/api/news/latest?limit=150", {
+        cache: "no-store",
+        timeoutMs: 12000,
+        signal: controller.signal,
+      });
+      const data = (await res.json()) as {
+        dbConnected?: boolean;
+        isDataStale24h?: boolean;
+        latestPublishedAtIso?: string | null;
+        articles?: NewsArticle[];
+      };
+      applyLatestPayload(data);
+    } catch (err) {
+      if (isAbortLikeError(err)) return;
+      setFetchError(
+        err instanceof Error
+          ? err.message
+          : "Unable to refresh live NCR news feed right now."
+      );
     } finally {
-      setIsRefreshing(false);
+      if (abortRef.current === controller) {
+        setIsRefreshing(false);
+      }
     }
-  };
+  }, [applyLatestPayload]);
+
+  useEffect(() => {
+    if (initialDataSource !== "mongodb" || initialArticles.length === 0) {
+      let cancelled = false;
+      Promise.resolve().then(() => {
+        if (!cancelled) void refreshFeed();
+      });
+      return () => {
+        cancelled = true;
+        abortRef.current?.abort();
+      };
+    }
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [initialArticles.length, initialDataSource, refreshFeed]);
 
   const locationCounts = useMemo(() => {
     const map: Partial<Record<NcrLocation | "All", number>> = {
@@ -111,16 +179,20 @@ export function LatestNewsClient({
                 </h1>
                 <span
                   className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
-                    dataSource === "mongodb"
-                      ? "bg-emerald-50 text-emerald-800 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-200 dark:border-emerald-800/60"
-                      : "bg-[var(--accent-soft)] text-[var(--accent-primary)] border-[var(--accent-primary)]/30"
+                    !dbConnected
+                      ? "bg-rose-50 text-rose-800 border-rose-200 dark:bg-rose-950/40 dark:text-rose-200 dark:border-rose-800/60"
+                      : isStale24h
+                      ? "bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-800/60"
+                      : "bg-emerald-50 text-emerald-800 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-200 dark:border-emerald-800/60"
                   }`}
                 >
                   <Database className="w-3 h-3" />
                   <span>
-                    {dataSource === "mongodb"
-                      ? "Live News Feed"
-                      : "Demo Preview"}
+                    {!dbConnected
+                      ? "Database Offline"
+                      : isStale24h
+                      ? "Stale Archive (>24h)"
+                      : "Live News Feed"}
                   </span>
                 </span>
               </div>
@@ -202,9 +274,87 @@ export function LatestNewsClient({
         </div>
       </div>
 
+      {fetchError && (
+        <ApiErrorBanner
+          title="Feed refresh failed"
+          message={fetchError}
+          retrying={isRefreshing}
+          onRetry={() => void refreshFeed()}
+        />
+      )}
+
+      {!dbConnected ? (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-300 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs sm:text-sm text-rose-900 dark:text-rose-100"
+        >
+          <div className="flex items-start gap-2.5">
+            <DatabaseZap className="w-4 h-4 text-rose-600 dark:text-rose-300 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-bold">Database Connection Unavailable:</span>{" "}
+              Unable to load live NCR articles from MongoDB. Check database network access and try again.
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={isRefreshing}
+            onClick={() => void refreshFeed()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-xs font-semibold shrink-0 disabled:opacity-60 self-start sm:self-auto"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? "animate-spin" : ""}`} />
+            <span>{isRefreshing ? "Retrying..." : "Retry"}</span>
+          </button>
+        </div>
+      ) : articles.length === 0 ? (
+        <div
+          role="status"
+          className="rounded-xl border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/35 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs sm:text-sm text-amber-900 dark:text-amber-100"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-300 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-bold">No Stored Articles Found:</span>{" "}
+              No collected NCR real estate news records exist yet. Scheduled collection will populate this feed.
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={isRefreshing}
+            onClick={() => void refreshFeed()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#003B3B] text-[#F4D58D] text-xs font-semibold shrink-0 disabled:opacity-60 self-start sm:self-auto"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? "animate-spin" : ""}`} />
+            <span>{isRefreshing ? "Checking..." : "Retry"}</span>
+          </button>
+        </div>
+      ) : isStale24h ? (
+        <div
+          role="status"
+          className="rounded-xl border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/35 px-4 py-3 flex items-start gap-2.5 text-xs sm:text-sm text-amber-900 dark:text-amber-100"
+        >
+          <Clock className="w-4 h-4 text-amber-600 dark:text-amber-300 shrink-0 mt-0.5" />
+          <div>
+            <span className="font-bold">Stale Feed Notice:</span>{" "}
+            Showing the latest stored articles from MongoDB (latest published:{" "}
+            <strong>
+              {latestPublishedAtIso
+                ? formatPublishedDateTime(latestPublishedAtIso, preferences.language)
+                : "Unknown time"}
+            </strong>
+            ). No new articles have been collected within the last 24 hours (IST).
+          </div>
+        </div>
+      ) : null}
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
         <div className="lg:col-span-8 space-y-4">
-          {filtered.length === 0 ? (
+          {isRefreshing && filtered.length === 0 ? (
+            <div className="space-y-4" aria-busy="true" aria-label="Refreshing news">
+              {Array.from({ length: 4 }).map((_, idx) => (
+                <HorizontalNewsCardSkeleton key={idx} />
+              ))}
+            </div>
+          ) : filtered.length === 0 ? (
             <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] p-10 text-center space-y-3">
               <p className="text-sm text-[var(--text-secondary)]">
                 {t.labels.noResults}

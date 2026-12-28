@@ -113,6 +113,7 @@ export async function GET(req: NextRequest) {
       endDate,
       page,
       pageSize,
+      allowDemoFallback: false,
     }),
     getArchiveCalendarCoverage({
       location,
@@ -127,6 +128,7 @@ export async function GET(req: NextRequest) {
       collectionOrigin,
       query,
       month: month && /^\d{4}-\d{2}$/.test(month) ? month : undefined,
+      allowDemoFallback: false,
     }),
   ]);
 

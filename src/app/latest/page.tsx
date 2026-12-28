@@ -1,7 +1,11 @@
 import { Suspense } from "react";
 import { connection } from "next/server";
-import { queryNewsFromDbOrFallback } from "@/lib/news/queries";
+import {
+  computeFeedFreshness,
+  queryNewsFromDbOrFallback,
+} from "@/lib/news/queries";
 import { LatestNewsClient } from "@/components/latest/LatestNewsClient";
+import { LatestNewsSkeleton } from "@/components/ui/SectionSkeletons";
 
 async function LatestFeedLoader({
   searchParams,
@@ -11,14 +15,23 @@ async function LatestFeedLoader({
   await connection();
   const params = await searchParams;
   const initialQuery = typeof params?.query === "string" ? params.query : "";
-  const { articles, dataSource } = await queryNewsFromDbOrFallback({
+  const { articles, dataSource, dbConnected } = await queryNewsFromDbOrFallback({
     limit: 150,
+    allowDemoFallback: false,
   });
+
+  const { latestPublishedAtIso, isDataStale24h } = computeFeedFreshness(
+    articles,
+    dbConnected
+  );
 
   return (
     <LatestNewsClient
       initialArticles={articles}
       initialDataSource={dataSource}
+      initialDbConnected={dbConnected}
+      initialIsStale24h={isDataStale24h}
+      initialLatestPublishedAtIso={latestPublishedAtIso}
       initialQuery={initialQuery}
     />
   );
@@ -30,13 +43,7 @@ export default function LatestNewsPage({
   searchParams: Promise<{ query?: string }>;
 }) {
   return (
-    <Suspense
-      fallback={
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-10 text-sm text-[var(--text-secondary)]">
-          Loading latest NCR real estate news...
-        </div>
-      }
-    >
+    <Suspense fallback={<LatestNewsSkeleton />}>
       <LatestFeedLoader searchParams={searchParams} />
     </Suspense>
   );

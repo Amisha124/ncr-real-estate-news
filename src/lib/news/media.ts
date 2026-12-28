@@ -39,6 +39,8 @@ export function isGenericPlaceholderImageUrl(rawUrl: string): boolean {
     "nhb.org.in/wp-content/uploads/2022/12/pic1.jpg",
     "/assets/font/masterplan",
     "404-image",
+    "loading-buffering",
+    "google-icon-",
     "-unsplash-",
     "legal500.com/intelligence-og-",
     "bptp-ui-new.netlify.app/img/og-image",

@@ -2,6 +2,7 @@ import { Suspense } from "react";
 import { connection } from "next/server";
 import { queryNewsFromDbOrFallback } from "@/lib/news/queries";
 import { GovernmentAnnouncementsPanel } from "@/components/dashboard/GovernmentAnnouncementsPanel";
+import { GovAnnouncementsSkeleton } from "@/components/ui/SectionSkeletons";
 import { Landmark } from "lucide-react";
 
 async function GovAnnouncementsLoader() {
@@ -9,6 +10,7 @@ async function GovAnnouncementsLoader() {
   const { articles } = await queryNewsFromDbOrFallback({
     onlyGovernmentAnnouncements: true,
     limit: 60,
+    allowDemoFallback: false,
   });
 
   const approvedCount = articles.filter(
@@ -62,13 +64,7 @@ async function GovAnnouncementsLoader() {
 
 export default function GovernmentAnnouncementsPage() {
   return (
-    <Suspense
-      fallback={
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-10 text-sm text-[var(--text-secondary)]">
-          Loading NCR government &amp; regulatory announcements...
-        </div>
-      }
-    >
+    <Suspense fallback={<GovAnnouncementsSkeleton />}>
       <GovAnnouncementsLoader />
     </Suspense>
   );

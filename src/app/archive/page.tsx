@@ -5,6 +5,7 @@ import {
   queryArchiveArticles,
 } from "@/lib/news/queries";
 import { ArchiveClient } from "@/components/archive/ArchiveClient";
+import { ArchiveSkeleton } from "@/components/ui/SectionSkeletons";
 import { CollectionOrigin } from "@/types/collector";
 import {
   NCR_LOCATIONS,
@@ -63,6 +64,7 @@ async function ArchiveLoader({
       query,
       page: 1,
       pageSize: 15,
+      allowDemoFallback: false,
     }),
     getArchiveCalendarCoverage({
       location,
@@ -70,6 +72,7 @@ async function ArchiveLoader({
       collectionOrigin,
       query,
       month,
+      allowDemoFallback: false,
     }),
   ]);
 
@@ -94,13 +97,7 @@ export default function ArchivePage({
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   return (
-    <Suspense
-      fallback={
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-10 text-sm text-[var(--text-secondary)]">
-          Loading historical NCR archive...
-        </div>
-      }
-    >
+    <Suspense fallback={<ArchiveSkeleton />}>
       <ArchiveLoader searchParams={searchParams} />
     </Suspense>
   );

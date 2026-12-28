@@ -1,55 +1,83 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { Bookmark, Trash2 } from "lucide-react";
-import { NEWS_ARTICLES } from "@/data/newsData";
 import { usePreferences } from "@/context/PreferencesContext";
 import { filterArticles } from "@/lib/newsHelpers";
+import { fetchWithTimeout, isAbortLikeError } from "@/lib/fetchWithTimeout";
 import { NewsCard } from "@/components/news/NewsCard";
 import { SearchBar } from "@/components/filters/SearchBar";
+import { ApiErrorBanner, BookmarksSkeleton } from "@/components/ui/SectionSkeletons";
 import { NewsArticle } from "@/types/news";
 
 export default function BookmarksPage() {
   const { bookmarks, clearBookmarks, isHydrated, t } = usePreferences();
   const [query, setQuery] = useState("");
   const [liveArticles, setLiveArticles] = useState<NewsArticle[]>([]);
+  const [isLoading, setIsLoading] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
-  useEffect(() => {
+  const loadBookmarks = useCallback(async () => {
     if (!isHydrated) return;
     if (bookmarks.length === 0) {
+      abortRef.current?.abort();
+      setLiveArticles([]);
+      setFetchError(null);
+      setIsLoading(false);
       return;
     }
 
-    let active = true;
-    const idsParam = encodeURIComponent(bookmarks.join(","));
-    fetch(`/api/news/latest?ids=${idsParam}&limit=150`, { cache: "no-store" })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { articles?: NewsArticle[] } | null) => {
-        if (active && Array.isArray(data?.articles)) {
-          setLiveArticles(data.articles);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setIsLoading(true);
+    setFetchError(null);
+    try {
+      const idsParam = encodeURIComponent(bookmarks.join(","));
+      const res = await fetchWithTimeout(`/api/news/latest?ids=${idsParam}&limit=150`, {
+        cache: "no-store",
+        timeoutMs: 12000,
+        signal: controller.signal,
+      });
+      const data = (await res.json()) as { articles?: NewsArticle[]; dbConnected?: boolean };
+      if (data.dbConnected === false) {
+        setFetchError("Unable to reach the database to load saved bookmarks.");
+        return;
+      }
+      setLiveArticles(Array.isArray(data?.articles) ? data.articles : []);
+    } catch (err) {
+      if (isAbortLikeError(err)) return;
+      setFetchError(
+        err instanceof Error ? err.message : "Unable to load saved bookmarks right now."
+      );
+    } finally {
+      if (abortRef.current === controller) {
+        setIsLoading(false);
+      }
+    }
   }, [isHydrated, bookmarks]);
 
-  const allPool = useMemo(() => {
-    const map = new Map<string, NewsArticle>();
-    for (const a of liveArticles) map.set(a.id, a);
-    for (const a of NEWS_ARTICLES) {
-      if (!map.has(a.id)) map.set(a.id, a);
-    }
-    return Array.from(map.values());
-  }, [liveArticles]);
+  useEffect(() => {
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) void loadBookmarks();
+    });
+    return () => {
+      cancelled = true;
+      abortRef.current?.abort();
+    };
+  }, [loadBookmarks]);
 
   const savedArticles = useMemo(() => {
     if (!isHydrated) return [];
-    const matched = allPool.filter((article) => bookmarks.includes(article.id));
+    const matched = liveArticles.filter((article) =>
+      bookmarks.includes(article.id)
+    );
     return filterArticles({ articles: matched, query });
-  }, [allPool, bookmarks, isHydrated, query]);
+  }, [liveArticles, bookmarks, isHydrated, query]);
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6">
@@ -88,10 +116,17 @@ export default function BookmarksPage() {
         </div>
       </div>
 
-      {!isHydrated ? (
-        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-10 text-center text-sm text-[var(--text-secondary)]">
-          Loading saved bookmarks...
-        </div>
+      {fetchError && (
+        <ApiErrorBanner
+          title="Could not load bookmarks"
+          message={fetchError}
+          onRetry={() => void loadBookmarks()}
+          retrying={isLoading}
+        />
+      )}
+
+      {!isHydrated || isLoading ? (
+        <BookmarksSkeleton cardsOnly />
       ) : savedArticles.length === 0 ? (
         <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] p-12 text-center space-y-3">
           <Bookmark className="w-8 h-8 text-[var(--text-muted)] mx-auto" />

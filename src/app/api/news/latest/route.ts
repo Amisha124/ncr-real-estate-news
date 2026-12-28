@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse, connection } from "next/server";
-import { queryNewsFromDbOrFallback } from "@/lib/news/queries";
+import {
+  computeFeedFreshness,
+  queryNewsFromDbOrFallback,
+} from "@/lib/news/queries";
 import {
   NCR_LOCATIONS,
   NEWS_CATEGORIES,
@@ -52,13 +55,22 @@ export async function GET(req: NextRequest) {
     endDate,
     onlyHighImpact,
     limit,
+    allowDemoFallback: false,
   });
+
+  const { latestPublishedAtIso, isDataStale24h } = computeFeedFreshness(
+    result.articles,
+    result.dbConnected
+  );
 
   return NextResponse.json(
     {
       status: "ok",
+      dbConnected: result.dbConnected,
       dataSource: result.dataSource,
       totalInDb: result.totalInDb,
+      latestPublishedAtIso,
+      isDataStale24h,
       count: result.articles.length,
       articles: result.articles,
       timestamp: new Date().toISOString(),

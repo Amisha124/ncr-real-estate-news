@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import {
   Archive,
@@ -13,13 +13,17 @@ import {
   RotateCcw,
   Search,
 } from "lucide-react";
-import { NEWS_ARTICLES } from "@/data/newsData";
 import { usePreferences } from "@/context/PreferencesContext";
 import { formatDateHeading } from "@/lib/newsHelpers";
+import { fetchWithTimeout, isAbortLikeError } from "@/lib/fetchWithTimeout";
 import { ArchiveCoverageResult } from "@/lib/news/queries";
 import { Calendar } from "@/components/archive/Calendar";
 import { NewsCard } from "@/components/news/NewsCard";
 import { SearchBar } from "@/components/filters/SearchBar";
+import {
+  ApiErrorBanner,
+  HorizontalNewsCardSkeleton,
+} from "@/components/ui/SectionSkeletons";
 import { CollectionOrigin, VerificationStatus } from "@/types/collector";
 import {
   AnnouncementImplementationStatus,
@@ -139,6 +143,13 @@ function ArchiveInner({
 
   const [loading, setLoading] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const initialCalParts = useMemo(() => {
     const ref =
@@ -172,6 +183,10 @@ function ArchiveInner({
       pageSize: number;
       month?: string;
     }) => {
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+
       setLoading(true);
       setFetchError(null);
 
@@ -200,12 +215,11 @@ function ArchiveInner({
         sp.set("page", String(params.page));
         sp.set("pageSize", String(params.pageSize));
 
-        const res = await fetch(`/api/archive/search?${sp.toString()}`, {
+        const res = await fetchWithTimeout(`/api/archive/search?${sp.toString()}`, {
           cache: "no-store",
+          timeoutMs: 12000,
+          signal: controller.signal,
         });
-        if (!res.ok) {
-          throw new Error(`Archive API returned HTTP ${res.status}`);
-        }
         const json = (await res.json()) as {
           dataSource: "mongodb" | "demo-fallback";
           pagination: ArchivePaginationState;
@@ -219,12 +233,17 @@ function ArchiveInner({
         if (json.coverage) {
           setCoverage(json.coverage);
         }
-      } catch {
+      } catch (err) {
+        if (isAbortLikeError(err)) return;
         setFetchError(
-          "Unable to load archived news right now. Please try again."
+          err instanceof Error
+            ? err.message
+            : "Unable to load archived news right now. Please try again."
         );
       } finally {
-        setLoading(false);
+        if (abortRef.current === controller) {
+          setLoading(false);
+        }
       }
     },
     []
@@ -444,7 +463,7 @@ function ArchiveInner({
                   <span>
                     {dataSource === "mongodb"
                       ? "Verified Historical Archive"
-                      : "Sample Archive Preview"}
+                      : "Historical Archive"}
                   </span>
                 </span>
               </div>
@@ -887,12 +906,28 @@ function ArchiveInner({
           </div>
 
           {fetchError && (
-            <div className="rounded-xl border border-rose-300 bg-rose-50 dark:bg-rose-950/30 dark:border-rose-800/60 p-4 text-xs text-rose-800 dark:text-rose-200">
-              {fetchError}
-            </div>
+            <ApiErrorBanner
+              title="Archive request failed"
+              message={fetchError}
+              retrying={loading}
+              onRetry={() =>
+                void fetchArchivePage({
+                  ...appliedFilters,
+                  page: pagination.page,
+                  pageSize: pagination.pageSize,
+                  month: viewedMonth,
+                })
+              }
+            />
           )}
 
-          {groupedByDate.length === 0 ? (
+          {loading ? (
+            <div className="space-y-4" aria-busy="true" aria-label="Searching archive">
+              {Array.from({ length: 4 }).map((_, idx) => (
+                <HorizontalNewsCardSkeleton key={idx} />
+              ))}
+            </div>
+          ) : groupedByDate.length === 0 ? (
             (() => {
               const isSingleDay =
                 Boolean(selectedCalendarDate) ||
@@ -1000,7 +1035,7 @@ function ArchiveInner({
 }
 
 export default function ArchiveClient({
-  initialArticles = NEWS_ARTICLES,
+  initialArticles = [],
   initialDataSource = "demo-fallback",
   initialPagination,
   initialCoverage,

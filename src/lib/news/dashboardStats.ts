@@ -1,10 +1,15 @@
 import { getDatabase } from "@/lib/mongodb";
 import { COLLECTIONS, ensureNewsIndexes } from "@/lib/news/dbIndexes";
+import { formatIstDateKey } from "@/lib/news/normalizer";
 import { CollectionRunDocument } from "@/types/collector";
 import { NCR_LOCATIONS } from "@/types/news";
 
 export interface DashboardMetrics {
   dbConnected: boolean;
+  latestPublishedAtIso: string | null;
+  latestCollectedAtIso: string | null;
+  isDataStale24h: boolean;
+  todayIstDateKey: string;
   stats: {
     totalNewsArchive: number;
     activeNewsSources: number;
@@ -17,7 +22,7 @@ export interface DashboardMetrics {
     successfulSources: number | null;
     failedSources: number | null;
     totalSourcesAttempted: number | null;
-    nextScheduledCollection: string | null; // null when Phase 5 scheduling is not configured
+    nextScheduledCollection: string | null;
   };
   marketSnapshot: {
     avgPropertyPrice: string | null;
@@ -33,6 +38,9 @@ export interface DashboardMetrics {
 }
 
 export async function getRealDashboardMetrics(): Promise<DashboardMetrics> {
+  const now = new Date();
+  const todayIstDateKey = formatIstDateKey(now);
+
   try {
     const db = await getDatabase();
     await ensureNewsIndexes(db);
@@ -43,12 +51,13 @@ export async function getRealDashboardMetrics(): Promise<DashboardMetrics> {
       COLLECTIONS.COLLECTION_RUNS
     );
 
-    const cutoff24h = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const cutoff24h = new Date(now.getTime() - 24 * 60 * 60 * 1000);
 
     const [
       totalNewsArchive,
       activeNewsSources,
       newLast24Hours,
+      latestArticleDoc,
       latestRun,
       snapshotDoc,
       trendDocs,
@@ -59,6 +68,19 @@ export async function getRealDashboardMetrics(): Promise<DashboardMetrics> {
         isNcrRelevant: { $ne: false },
         publishedAt: { $gte: cutoff24h },
       }),
+      articlesCol.findOne(
+        { isNcrRelevant: { $ne: false }, publishedAt: { $ne: null } },
+        {
+          sort: { publishedAt: -1, collectedAt: -1 },
+          projection: {
+            _id: 0,
+            publishedAt: 1,
+            publishedAtIso: 1,
+            collectedAt: 1,
+            collectedAtIso: 1,
+          },
+        }
+      ),
       runsCol.find({}).sort({ startedAt: -1 }).limit(1).toArray(),
       db
         .collection<{
@@ -83,9 +105,30 @@ export async function getRealDashboardMetrics(): Promise<DashboardMetrics> {
     ]);
 
     const run = latestRun[0] ?? null;
+    const latestPublishedAtIso = latestArticleDoc?.publishedAt
+      ? new Date(latestArticleDoc.publishedAt).toISOString()
+      : (latestArticleDoc?.publishedAtIso as string | null) ?? null;
+    const latestCollectedAtIso = latestArticleDoc?.collectedAt
+      ? new Date(latestArticleDoc.collectedAt).toISOString()
+      : run
+      ? new Date(run.completedAt).toISOString()
+      : null;
+
+    const latestPubMs = latestPublishedAtIso
+      ? Date.parse(latestPublishedAtIso)
+      : NaN;
+    const isDataStale24h =
+      totalNewsArchive > 0 &&
+      (newLast24Hours === 0 ||
+        !Number.isFinite(latestPubMs) ||
+        latestPubMs < cutoff24h.getTime());
 
     return {
       dbConnected: true,
+      latestPublishedAtIso,
+      latestCollectedAtIso,
+      isDataStale24h,
+      todayIstDateKey,
       stats: {
         totalNewsArchive,
         activeNewsSources,
@@ -100,7 +143,7 @@ export async function getRealDashboardMetrics(): Promise<DashboardMetrics> {
         successfulSources: run ? run.sourcesSucceeded : null,
         failedSources: run ? run.sourcesFailed : null,
         totalSourcesAttempted: run ? run.sourcesAttempted : null,
-        nextScheduledCollection: null, // Phase 5 cron scheduling not yet configured
+        nextScheduledCollection: "Hourly (GitHub Actions) • Daily 8:30 PM IST (Vercel)",
       },
       marketSnapshot: {
         avgPropertyPrice: snapshotDoc?.avgPropertyPrice ?? null,
@@ -119,6 +162,10 @@ export async function getRealDashboardMetrics(): Promise<DashboardMetrics> {
   } catch {
     return {
       dbConnected: false,
+      latestPublishedAtIso: null,
+      latestCollectedAtIso: null,
+      isDataStale24h: false,
+      todayIstDateKey,
       stats: {
         totalNewsArchive: 0,
         activeNewsSources: 0,
